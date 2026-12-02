@@ -69,6 +69,7 @@ ExternalProject_Add_StepDependencies(venus-mesa stage-protocol venus-protocol-so
 add_custom_command(
     OUTPUT "${VENUS_FRAMEWORK_DIR}/Versions/A/Venus"
     COMMAND "${CMAKE_COMMAND}" "-DICD=${_mesa_icd}" "-DFRAMEWORK=${VENUS_FRAMEWORK_DIR}"
+        "-DRELEASE_VERSION=${PROJECT_VERSION}" "-DBUNDLE_VERSION=${VENUS_BUNDLE_VERSION}"
         -P "${PROJECT_SOURCE_DIR}/cmake/StageFramework.cmake"
     DEPENDS "${_mesa_icd}" "${PROJECT_SOURCE_DIR}/cmake/StageFramework.cmake"
     VERBATIM

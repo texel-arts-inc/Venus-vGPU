@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 cmake_minimum_required(VERSION 3.24)
-project(VenusVGPU VERSION 1.0 LANGUAGES C CXX)
+project(VenusVGPU VERSION 1.1 LANGUAGES C CXX)
 include(cmake/FindExecutable.cmake)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
@@ -14,6 +14,7 @@ option(VENUS_BUILD_DEMO "Build the Vulkan Cornell box" OFF)
 option(VENUS_BUILD_OLLAMA "Build a native macOS Ollama runner for Venus Vulkan" OFF)
 
 if(VENUS_BUILD_HOST)
+    set(VENUS_BUNDLE_VERSION "3" CACHE STRING "CFBundleVersion for the Venus app, framework, and DriverKit extension")
     if(NOT APPLE)
         message(FATAL_ERROR "VENUS_BUILD_HOST requires macOS.")
     endif()

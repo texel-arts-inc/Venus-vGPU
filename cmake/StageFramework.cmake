@@ -17,17 +17,18 @@ foreach(dependency IN LISTS dependencies)
         message(FATAL_ERROR "Unexpected Venus framework dependency: ${dependency}")
     endif()
 endforeach()
-file(WRITE "${resources}/Info.plist" [=[<?xml version="1.0" encoding="UTF-8"?>
+string(CONFIGURE [=[<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>Venus</string>
 <key>CFBundleIdentifier</key><string>com.texel-arts.venus-vgpu.framework</string>
 <key>CFBundleName</key><string>Venus</string>
 <key>CFBundlePackageType</key><string>FMWK</string>
-<key>CFBundleShortVersionString</key><string>1.0</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>@RELEASE_VERSION@</string>
+<key>CFBundleVersion</key><string>@BUNDLE_VERSION@</string>
 </dict></plist>
-]=])
+]=] framework_info @ONLY)
+file(WRITE "${resources}/Info.plist" "${framework_info}")
 file(WRITE "${resources}/icd.d/Venus_icd.json" [=[{
   "file_format_version": "1.0.1",
   "ICD": {
