@@ -51,7 +51,11 @@ add_elf() {
     while IFS= read -r dependency; do
         case "$dependency" in
             */libvirglrenderer.so.1) continue ;; # Staged above under its guest SONAME.
-            "$nvidia/"*) continue ;; # The NVIDIA libraries below have explicit guest paths.
+            "$nvidia/"*)
+                # Install the name reported by ldd, including versioned DT_NEEDED entries.
+                add_file "$dependency" "/usr/lib64/${dependency##*/}"
+                continue
+                ;;
         esac
         add_file "$dependency" "$dependency"
     done < <(awk '/=> \// {print $3} /^[[:space:]]*\// {print $1}' <<< "$linked")
@@ -92,7 +96,7 @@ printf 'root:x:0:0:root:/root:/bin/bash\nvenus:x:1000:1000:Venus:/run/venus:/bin
 printf 'root:x:0:\nvenus:x:1000:\n' > "$runtime/etc/group"
 
 if [[ $gpu == nvidia ]]; then
-    version=620.70.06
+    version=620.85.02
     export LD_LIBRARY_PATH=$nvidia
     add_elf "$nvidia/libGLX_nvidia.so.$version" /usr/lib64/libGLX_nvidia.so.0
     add_elf "$nvidia/libEGL_nvidia.so.$version" /usr/lib64/libEGL_nvidia.so.0
@@ -104,6 +108,13 @@ if [[ $gpu == nvidia ]]; then
         add_elf "$nvidia/libnvidia-present.so.$version" "/usr/lib64/libnvidia-present.so.$version"
     fi
     unset LD_LIBRARY_PATH
+    # Check the staged root in isolation so the builder cannot supply missing libraries.
+    for library in libGLX_nvidia.so.0 libEGL_nvidia.so.0 libnvidia-ml.so.1; do
+        if ! chroot "$runtime" /lib/ld-linux-aarch64.so.1 --list "/usr/lib64/$library"; then
+            printf 'NVIDIA dependency check failed in the guest image: %s\n' "$library" >&2
+            exit 1
+        fi
+    done
     add_file "$nvidia/nvidia_icd.json" /etc/vulkan/icd.d/nvidia_icd.json
     add_file "$nvidia/10_nvidia.json" /usr/share/glvnd/egl_vendor.d/10_nvidia.json
     add_file "$nvidia/LICENSE" /usr/share/licenses/nvidia-driver/LICENSE

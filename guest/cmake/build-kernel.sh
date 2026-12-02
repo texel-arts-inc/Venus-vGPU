@@ -72,7 +72,7 @@ fi
 "${kbuild[@]}" "M=$module_source" modules
 
 release=$(cat "$out/include/config/kernel.release")
-if [[ $release != 7.3.3-applevfio ]]; then
+if [[ $release != 7.3.7-applevfio ]]; then
     printf 'Unexpected Venus guest kernel release: %s\n' "$release" >&2
     exit 1
 fi

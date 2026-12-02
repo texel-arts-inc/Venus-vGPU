@@ -7,11 +7,11 @@ endif()
 
 set(VENUS_GUEST_GPU "none" CACHE STRING "Guest GPU driver (none, nvidia, nouveau)")
 set_property(CACHE VENUS_GUEST_GPU PROPERTY STRINGS none nvidia nouveau)
-set(VENUS_GUEST_LINUX_SOURCE "" CACHE PATH "Local clean Linux Git checkout at v7.3.3 (optional)")
-set(VENUS_GUEST_LINUX_ARCHIVE "" CACHE FILEPATH "Local kernel.org Linux 7.3.3 .tar.xz (optional)")
+set(VENUS_GUEST_LINUX_SOURCE "" CACHE PATH "Local clean Linux Git checkout at v7.3.7 (optional)")
+set(VENUS_GUEST_LINUX_ARCHIVE "" CACHE FILEPATH "Local kernel.org Linux 7.3.7 .tar.xz (optional)")
 set(VENUS_GUEST_MODULE_KEY "" CACHE FILEPATH "Private RSA signing key and certificate in a combined PEM")
-set(VENUS_GUEST_NVIDIA_INSTALLER "" CACHE FILEPATH "Local NVIDIA-Linux-aarch64-620.70.06.run")
-set(VENUS_GUEST_NVIDIA_SHA256 "3fa65a9271e0dde2a4e58c4965c38885a02a3a42accdcb26fc817410607f3e03")
+set(VENUS_GUEST_NVIDIA_INSTALLER "" CACHE FILEPATH "Local NVIDIA-Linux-aarch64-620.85.02.run")
+set(VENUS_GUEST_NVIDIA_SHA256 "877d18c040c4a02246ef0a58df343dc606a3593adb9fc342bc49e6fd36f8bdf2")
 option(VENUS_GUEST_DOWNLOAD_NVIDIA "Download the pinned NVIDIA installer" OFF)
 set(VENUS_GUEST_SOURCE_DATE_EPOCH "1793966400" CACHE STRING "Unix timestamp used for guest builds")
 set(VENUS_GUEST_VRAM_SIZE_MIB "24576" CACHE STRING "VRAM scratch capacity in MiB")
@@ -99,8 +99,8 @@ endforeach()
 
 include(ExternalProject)
 find_package(Git REQUIRED)
-set(kernel_commit "d50d994bffa3c7c6db2d8bc4c5f0c55e3f46b0cd")
-set(kernel_sha256 "79c66dde66cd96877fcde8f7d36aec946b1f423d2b97b5a7b1751b75c764f3d1")
+set(kernel_commit "c75c928bb4af01748aa107d9fb254e7ac79c49a9")
+set(kernel_sha256 "c4cbb90c12f90d59e49320b9ab0b5e7b7de0c15dd56ede5bc0c81ba16b30e59d")
 set(linux_source "${guest_build}/linux-source")
 if(VENUS_GUEST_LINUX_SOURCE AND VENUS_GUEST_LINUX_ARCHIVE)
   message(FATAL_ERROR "Choose either VENUS_GUEST_LINUX_SOURCE or VENUS_GUEST_LINUX_ARCHIVE.")
@@ -125,11 +125,11 @@ set(linux_stamp "${guest_build}/venus-linux-source-prefix/src/venus-linux-source
 
 set(nvidia_archive "")
 if(VENUS_GUEST_GPU STREQUAL "nvidia")
-  set(nvidia_base_url "https://download.nvidia.com/XFree86/Linux-aarch64/620.70.06")
+  set(nvidia_base_url "https://download.nvidia.com/XFree86/Linux-aarch64/620.85.02")
   set(nvidia_license_sha256 "c692fb14ad4f499c6aee1b9e144e6905148c420e6225b17cb2937366c1e507ad")
-  set(nvidia_license "${guest_build}/NVIDIA-620.70.06-license.txt")
-  set(nvidia_receipt "${guest_build}/NVIDIA-620.70.06-license.accepted")
-  set(nvidia_archive "${guest_build}/NVIDIA-Linux-aarch64-620.70.06.run")
+  set(nvidia_license "${guest_build}/NVIDIA-620.85.02-license.txt")
+  set(nvidia_receipt "${guest_build}/NVIDIA-620.85.02-license.accepted")
+  set(nvidia_archive "${guest_build}/NVIDIA-Linux-aarch64-620.85.02.run")
   add_custom_command(
     OUTPUT "${nvidia_license}"
     COMMAND "${CMAKE_COMMAND}" "-DDESTINATION=${nvidia_license}"
@@ -148,7 +148,7 @@ if(VENUS_GUEST_GPU STREQUAL "nvidia")
     OUTPUT "${nvidia_archive}"
     COMMAND "${CMAKE_COMMAND}" "-DLOCAL_FILE=${VENUS_GUEST_NVIDIA_INSTALLER}"
             "-DDESTINATION=${nvidia_archive}"
-            "-DURL=${nvidia_base_url}/NVIDIA-Linux-aarch64-620.70.06.run"
+            "-DURL=${nvidia_base_url}/NVIDIA-Linux-aarch64-620.85.02.run"
             "-DSHA256=${VENUS_GUEST_NVIDIA_SHA256}" -P "${guest_dir}/cmake/Acquire.cmake"
     DEPENDS "${nvidia_receipt}" "${guest_build}/guest-inputs" "${guest_dir}/cmake/Acquire.cmake"
             ${VENUS_GUEST_NVIDIA_INSTALLER}

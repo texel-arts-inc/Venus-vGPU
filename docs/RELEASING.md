@@ -18,9 +18,9 @@
    identities, then notarize and test the installer on a Mac with
    normal system validation. [Apple system extensions](https://developer.apple.com/documentation/systemextensions/)
 
-The exact NVIDIA Linux aarch64 620.70.06 agreement has a conditional
+The exact NVIDIA Linux aarch64 620.85.02 agreement has a conditional
 redistribution grant in section 1.1(d). It covers eligible open-source
 kernel environments and requires unchanged vendor binaries and delivery
 of the agreement to each recipient. Venus uses a separate user-supplied
 or opt-in vendor download. This also keeps the NVIDIA guest image out
-of the source release. [NVIDIA aarch64 agreement](https://download.nvidia.com/XFree86/Linux-aarch64/620.70.06/license.txt)
+of the source release. [NVIDIA aarch64 agreement](https://download.nvidia.com/XFree86/Linux-aarch64/620.85.02/license.txt)

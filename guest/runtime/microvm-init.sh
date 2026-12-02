@@ -85,13 +85,9 @@ test -c "$pm_port"
 setfiles /etc/venus-device-contexts "$pm_port"
 echo "Venus microVM found PM port $pm_port"
 
-if [[ $gpu == nouveau ]]; then
-    # The Apple DMA transport is shared. Its NVIDIA-specific code patches
-    # apply only to the NVIDIA-supplied driver.
-    insmod /usr/lib/venus/modules/apple_dma.ko enable_quirks=0
-else
-    insmod /usr/lib/venus/modules/apple_dma.ko
-fi
+# The DMA transport supports both guest driver profiles. Keep vendor-specific
+# kernel code patching disabled, as in the qualified NVIDIA image.
+insmod /usr/lib/venus/modules/apple_dma.ko enable_quirks=0
 insmod /usr/lib/venus/modules/venus_ivshmem.ko
 insmod /usr/lib/venus/modules/rv_guest_pool.ko
 while IFS= read -r module; do
