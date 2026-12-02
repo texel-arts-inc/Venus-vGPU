@@ -16,16 +16,18 @@ Use separate build directories for macOS and Linux aarch64.
 
 Install Xcode, CMake 3.24 or newer, Git, Ninja, Meson, pkg-config, and Python
 3.10 or newer with Mako and PyYAML. Put the Meson/Python environment on PATH.
-The Vulkan loader is needed to run Vulkan applications.
+The host build provides a Vulkan loader built from pinned Khronos sources.
 
 ```sh
-cmake -S . -B build-host -G Ninja -DVENUS_BUILD_HOST=ON
-cmake --build build-host --target venus-framework
+cmake -S . -B build-host -G Ninja -DVENUS_BUILD_HOST=ON \
+  -DVENUS_QEMU_DEPS_PREFIX=/absolute/path/to/dependency-prefix
+cmake --build build-host --target venus-framework venus-vulkan-loader
 ```
 
 The ICD manifest is at
 `build-host/framework/Venus.framework/Resources/icd.d/Venus_icd.json`.
-Use `VK_DRIVER_FILES` to select it. A running Venus guest is required for
+Use `VK_DRIVER_FILES` to select it. Link your application to the loader in
+`build-host/host/vulkan/lib` and add that directory to its runtime search path. A running Venus guest is required for
 physical-device enumeration.
 
 ### Guest and standalone installer
@@ -33,7 +35,7 @@ physical-device enumeration.
 Build the guest on Linux aarch64. See [Guest build](guest/README.md) for
 dependencies, signing, and driver options. The macOS
 [host build](host/README.md) consumes the four guest artifacts, generates
-the matching device tree, and packages the private QEMU runtime.
+the matching device tree, and packages the private QEMU runtime and Vulkan loader.
 
 The public source tree contains no NVIDIA driver payload. To build an
 NVIDIA guest, review NVIDIA's terms and pass the arm64 installer to CMake,

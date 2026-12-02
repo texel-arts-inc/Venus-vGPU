@@ -13,8 +13,10 @@ set(VENUS_MACOS_MIN_VERSION "26.2" CACHE STRING "macOS deployment target for Ven
 set(VENUS_BUNDLE_VERSION "1" CACHE STRING "CFBundleVersion for Venus.app and its DriverKit extension")
 set(VENUS_GUEST_ARTIFACTS_DIR "" CACHE PATH "Directory containing the Linux guest artifacts")
 set(VENUS_QEMU_PREFIX "" CACHE PATH "Optional existing patched and relocated QEMU runtime prefix")
-set(VENUS_QEMU_ARCHIVE "" CACHE FILEPATH "Optional local QEMU 11.1.3 release archive")
+set(VENUS_QEMU_DEPS_PREFIX "" CACHE PATH "Prefix containing the source-built QEMU dependencies")
+set(VENUS_QEMU_ARCHIVE "" CACHE FILEPATH "Optional local QEMU 11.1.4 release archive")
 set(VENUS_DTC_ARCHIVE "" CACHE FILEPATH "Optional local archive of the pinned DTC commit")
+set(VENUS_EDK2_FIRMWARE_DIR "" CACHE PATH "Optional directory containing the ARM UEFI images and license notices")
 set(VENUS_BASE_DTB "" CACHE FILEPATH "Optional base.dtb generated with the Venus VM memory topology")
 set(VENUS_APP_SIGN_IDENTITY "-" CACHE STRING "macOS app and DriverKit signing identity")
 set(VENUS_INSTALLER_SIGN_IDENTITY "" CACHE STRING "Optional macOS installer signing identity")
@@ -26,6 +28,8 @@ set(VENUS_DRIVER_ENTITLEMENTS "${CMAKE_CURRENT_SOURCE_DIR}/driver/Entitlements.p
 if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
     message(FATAL_ERROR "The Venus host targets require Apple Silicon.")
 endif()
+
+include(VulkanLoader.cmake)
 
 set(app_executable "${CMAKE_CURRENT_BINARY_DIR}/app/Venus")
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/app")
@@ -63,11 +67,11 @@ add_custom_target(venus-driver DEPENDS "${driver_bundle}/${VENUS_DRIVER_ID}")
 set(dtc_source "${CMAKE_CURRENT_BINARY_DIR}/dtc-src")
 if(VENUS_DTC_ARCHIVE)
     set(dtc_fetch URL "${VENUS_DTC_ARCHIVE}"
-        URL_HASH SHA256=e115f987eec23a1ba25150a46ced1675de3716072d3b4905afb3a9cda0f007c7
+        URL_HASH SHA256=e32de4064fb05ce673cea9d5d8d0bd63e9ef1d09e4902e1585c080b301c99181
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 else()
     set(dtc_fetch GIT_REPOSITORY https://github.com/dgibson/dtc.git
-        GIT_TAG b6910bec11614980a21e46fbccc35934b671bd81)
+        GIT_TAG 8f48565e5cfedc74d3f7512f1e0188e9d85dc1de)
 endif()
 set(fdt_dir "${dtc_source}/libfdt")
 set(fdt_sources)
@@ -98,15 +102,17 @@ else()
     if(CMAKE_CURRENT_BINARY_DIR MATCHES "[ :]")
         message(FATAL_ERROR "QEMU requires a build path without spaces or colons.")
     endif()
-    pkg_check_modules(VENUS_QEMU_GLIB REQUIRED glib-2.0>=2.66)
-    pkg_check_modules(VENUS_QEMU_PIXMAN REQUIRED pixman-1)
+    if(NOT IS_DIRECTORY "${VENUS_QEMU_DEPS_PREFIX}/lib/pkgconfig")
+        message(FATAL_ERROR "Set VENUS_QEMU_DEPS_PREFIX to the source dependency prefix with lib/pkgconfig.")
+    endif()
+    file(REAL_PATH "${VENUS_QEMU_DEPS_PREFIX}" qemu_deps_prefix)
     if(VENUS_QEMU_ARCHIVE)
         set(qemu_fetch URL "${VENUS_QEMU_ARCHIVE}"
-            URL_HASH SHA256=5a8289c7940dc77d3873c81a6c29ba3afe1446fc9d36e77fa1658cdbecb84b22
+            URL_HASH SHA256=2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458
             DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
     else()
         set(qemu_fetch GIT_REPOSITORY https://github.com/qemu/qemu.git
-            GIT_TAG v11.1.3 GIT_SHALLOW TRUE)
+            GIT_TAG v11.1.4 GIT_SHALLOW TRUE)
     endif()
     set(qemu_src "${CMAKE_CURRENT_BINARY_DIR}/qemu-src")
     set(qemu_dependencies venus-dtc)
@@ -150,7 +156,8 @@ else()
             "-DPATCHES=${patch_argument}"
             "-DPM_SOURCES=${pm_argument}" -P "${CMAKE_CURRENT_SOURCE_DIR}/qemu/ApplyPatches.cmake"
         CONFIGURE_COMMAND "${CMAKE_COMMAND}" -E env "PIP_CACHE_DIR=${CMAKE_CURRENT_BINARY_DIR}/pip-cache"
-            "PKG_CONFIG=${PKG_CONFIG_EXECUTABLE}"
+            "PKG_CONFIG=${PKG_CONFIG_EXECUTABLE}" "PKG_CONFIG_PATH="
+            "PKG_CONFIG_LIBDIR=${qemu_deps_prefix}/lib/pkgconfig:${qemu_deps_prefix}/share/pkgconfig"
             <SOURCE_DIR>/configure --target-list=aarch64-softmmu --without-default-features
             --enable-hvf --enable-tcg --enable-tools --enable-pixman --disable-guest-agent --disable-docs
             --enable-fdt=internal "--python=${CMAKE_CURRENT_BINARY_DIR}/qemu-python"
@@ -165,7 +172,8 @@ else()
     foreach(name IN LISTS patch_series)
         ExternalProject_Add_StepDependencies(venus-qemu patch "${qemu_patches}/${name}")
     endforeach()
-    list(APPEND qemu_package_args --qemu-source "${qemu_src}" --qemu-build "${qemu_build}")
+    list(APPEND qemu_package_args --qemu-source "${qemu_src}" --qemu-build "${qemu_build}"
+        --qemu-deps-prefix "${qemu_deps_prefix}")
 endif()
 
 set(package_file "${CMAKE_BINARY_DIR}/Venus vGPU.pkg")
@@ -178,11 +186,12 @@ add_custom_target(venus-package
         --driver-entitlements "${VENUS_DRIVER_ENTITLEMENTS}"
         "--driver-profile=${VENUS_DRIVER_PROVISIONING_PROFILE}" --launcher "$<TARGET_FILE:venus-vgpud>"
         --mesa-licenses "${VENUS_MESA_SOURCE_DIR}/licenses"
-        --framework "${VENUS_FRAMEWORK_DIR}" "--guest=${VENUS_GUEST_ARTIFACTS_DIR}"
-        "--base-dtb=${VENUS_BASE_DTB}" "--identity=${VENUS_APP_SIGN_IDENTITY}"
+        --framework "${VENUS_FRAMEWORK_DIR}" --loader-dir "${venus_vulkan_loader_dir}"
+        --loader-source "${venus_vulkan_loader_source}" "--guest=${VENUS_GUEST_ARTIFACTS_DIR}"
+        "--base-dtb=${VENUS_BASE_DTB}" "--edk2-firmware=${VENUS_EDK2_FIRMWARE_DIR}" "--identity=${VENUS_APP_SIGN_IDENTITY}"
         "--installer-identity=${VENUS_INSTALLER_SIGN_IDENTITY}"
         ${qemu_package_args}
-    DEPENDS venus-app venus-driver venus-vgpud venus-qemu venus-framework
+    DEPENDS venus-app venus-driver venus-vgpud venus-qemu venus-framework venus-vulkan-loader
     BYPRODUCTS "${package_file}" USES_TERMINAL VERBATIM)
 find_executable(VENUS_HDIUTIL NAMES hdiutil REQUIRED)
 add_custom_target(venus-dmg

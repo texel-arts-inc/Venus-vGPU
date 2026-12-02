@@ -8,13 +8,11 @@ applies the [Ollama patches](../patches/ollama).
 
 Install Xcode Command Line Tools, CMake 3.24 or newer, Git, Ninja, Go 1.26.10
 or newer, Vulkan headers and loader, shaderc (`glslc`), and SPIRV-Headers.
-For a Homebrew toolchain, use:
+Make the dependencies discoverable through PATH and CMake’s search paths.
 
 ```sh
-brew install cmake git ninja go vulkan-headers vulkan-loader shaderc spirv-headers
 cmake -S . -B build-inference -G Ninja \
-  -DVENUS_BUILD_HOST=OFF -DVENUS_BUILD_OLLAMA=ON \
-  -DCMAKE_PREFIX_PATH="$(brew --prefix)"
+  -DVENUS_BUILD_HOST=OFF -DVENUS_BUILD_OLLAMA=ON
 cmake --build build-inference --target venus-ollama
 ```
 

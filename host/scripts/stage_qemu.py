@@ -79,15 +79,15 @@ def copy_runtime(prefix, contents):
             pending.append(target)
 
     resources = contents / "Resources"
-    shutil.copytree(prefix / "share/qemu-11.1.3", resources / "QEMU")
+    shutil.copytree(prefix / "share/qemu-11.1.4", resources / "QEMU")
     notices = prefix / "share/virtualization"
     licenses = resources / "OpenSourceLicenses"
     shutil.copytree(notices / "licenses", licenses)
     shutil.copy2(notices / "sources.json", licenses)
-    shutil.copytree(notices / "qemu-11.1.3-build", licenses / "QEMU-build")
+    shutil.copytree(notices / "qemu-11.1.4-build", licenses / "QEMU-build")
 
 
-def bundle_dylibs(executables, frameworks):
+def bundle_dylibs(executables, frameworks, dependency_prefix):
     """Relocate the absolute install names emitted by the host pkg-config libraries."""
     sources = {}
     pending = [(original, image, True) for original, image in executables]
@@ -104,6 +104,8 @@ def bundle_dylibs(executables, frameworks):
             if not source.is_absolute():
                 raise ValueError(f"{original} uses an unsupported install name: {dependency}")
             canonical = source.resolve(strict=True)
+            if not canonical.is_relative_to(dependency_prefix):
+                raise ValueError(f"{original} has a dependency outside the source prefix: {canonical}")
             filename = source.name
             dest = frameworks / filename
             if filename not in sources:
@@ -132,7 +134,7 @@ def bundle_dylibs(executables, frameworks):
                 raise ValueError(f"Unresolved private dependency of {image}: {dependency}")
 
 
-def stage_source_runtime(source, build, contents):
+def stage_source_runtime(source, build, contents, dependency_prefix):
     helpers = contents / "Helpers"
     resources = contents / "Resources"
     inputs = {
@@ -146,18 +148,13 @@ def stage_source_runtime(source, build, contents):
         image = helpers / helper
         shutil.copy2(original, image)
         images.append((original, image))
-    bundle_dylibs(images, contents / "Frameworks")
+    bundle_dylibs(images, contents / "Frameworks", dependency_prefix.resolve(strict=True))
 
     qemu_data = resources / "QEMU"
     qemu_data.mkdir()
     pc_bios = source / "pc-bios"
-    for filename in ("edk2-aarch64-code.fd", "edk2-arm-vars.fd"):
-        with bz2.open(pc_bios / f"{filename}.bz2", "rb") as compressed:
-            with (qemu_data / filename).open("wb") as unpacked:
-                shutil.copyfileobj(compressed, unpacked)
     (qemu_data / "firmware").mkdir()
     shutil.copy2(pc_bios / "descriptors/60-edk2-aarch64.json", qemu_data / "firmware")
-    shutil.copy2(pc_bios / "edk2-licenses.txt", qemu_data)
     # A passthrough device can request its option ROM via the virtio/PCI bus.
     for rom in pc_bios.glob("*.rom"):
         shutil.copy2(rom, qemu_data)
@@ -178,14 +175,29 @@ def stage_source_runtime(source, build, contents):
     shutil.copytree(project / "pm", qemu_notices / "pm")
 
 
-def stage_qemu(contents, *, prefix=None, source=None, build=None):
+def stage_qemu(contents, *, prefix=None, source=None, build=None, dependency_prefix=None,
+               firmware=None):
     (contents / "Frameworks").mkdir()
     (contents / "Resources").mkdir()
     if prefix:
         copy_runtime(prefix, contents)
     else:
-        stage_source_runtime(source, build, contents)
+        stage_source_runtime(source, build, contents, dependency_prefix)
     qemu_data = contents / "Resources/QEMU"
+    if firmware or not prefix:
+        for filename in ("edk2-aarch64-code.fd", "edk2-arm-vars.fd"):
+            target = qemu_data / filename
+            if firmware:
+                image = firmware / filename
+                if image.stat().st_size != 64 * 1024 * 1024:
+                    raise ValueError(f"Expected a 64 MiB ARM UEFI flash image: {image}")
+                shutil.copy2(image, target)
+            else:
+                with bz2.open(source / "pc-bios" / f"{filename}.bz2", "rb") as compressed:
+                    with target.open("wb") as unpacked:
+                        shutil.copyfileobj(compressed, unpacked)
+        notices = firmware if firmware else source / "pc-bios"
+        shutil.copy2(notices / "edk2-licenses.txt", qemu_data)
     for descriptor in (qemu_data / "firmware").glob("*.json"):
         firmware = json.loads(descriptor.read_text())
         for key in ("executable", "nvram-template"):

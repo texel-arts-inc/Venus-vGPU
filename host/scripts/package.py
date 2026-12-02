@@ -33,7 +33,7 @@ def verify_qemu(contents):
     helpers = contents / "Helpers"
     qemu = helpers / QEMU_HELPER
     version = command_output(qemu, "--version").splitlines()[0]
-    if not version.startswith("QEMU emulator version 11.1.3"):
+    if not version.startswith("QEMU emulator version 11.1.4"):
         raise ValueError(f"Unexpected bundled QEMU version: {version}")
     devices = command_output(qemu, "-device", "help")
     for device in ("apple-dma-pci", "ivshmem-doorbell", "vfio-apple-pci"):
@@ -85,7 +85,9 @@ def build(args, root, guest_inputs):
     if args.driver_profile:
         shutil.copy2(input_file(args.driver_profile), driver / "embedded.provisionprofile")
 
-    stage_qemu(contents, prefix=args.qemu_prefix, source=args.qemu_source, build=args.qemu_build)
+    stage_qemu(contents, prefix=args.qemu_prefix, source=args.qemu_source, build=args.qemu_build,
+               dependency_prefix=args.qemu_deps_prefix,
+               firmware=args.edk2_firmware)
     license_dir = contents / "Resources/OpenSourceLicenses"
     project = Path(__file__).resolve().parents[2]
     shutil.copy2(project / "NOTICE", license_dir)
@@ -93,6 +95,15 @@ def build(args, root, guest_inputs):
     shutil.copytree(project / "LICENSES", license_dir / "LICENSES")
     if args.mesa_licenses:
         shutil.copytree(args.mesa_licenses, license_dir / "Mesa")
+
+    loader = contents / "Frameworks/libvulkan.1.dylib"
+    shutil.copy2(input_file(args.loader_dir / "libvulkan.1.dylib"), loader)
+    for dependency in command_output("/usr/bin/otool", "-L", loader).splitlines()[2:]:
+        if not dependency.strip().startswith(("/usr/lib/", "/System/Library/")):
+            raise ValueError(f"Vulkan loader has an external dependency: {dependency.strip()}")
+    loader_notices = license_dir / "Vulkan-Loader"
+    shutil.copytree(args.loader_source / "LICENSES", loader_notices)
+    shutil.copy2(args.loader_source / "LICENSE.txt", loader_notices)
 
     for image in (contents / "Frameworks").iterdir():
         codesign(image, args.identity)
@@ -154,16 +165,16 @@ def package(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("output", "app", "app-info", "app-entitlements", "driver",
-                   "driver-entitlements", "launcher", "framework"):
+                   "driver-entitlements", "launcher", "framework", "loader-dir", "loader-source"):
         parser.add_argument(f"--{option}", type=Path, required=True)
-    for option in ("guest", "base-dtb", "app-profile", "driver-profile", "qemu-prefix",
-                   "qemu-source", "qemu-build", "mesa-licenses"):
+    for option in ("guest", "base-dtb", "edk2-firmware", "app-profile", "driver-profile", "qemu-prefix",
+                   "qemu-source", "qemu-build", "qemu-deps-prefix", "mesa-licenses"):
         parser.add_argument(f"--{option}", type=lambda value: Path(value) if value else None)
     for option in ("identity", "installer-identity", "identifier", "version"):
         parser.add_argument(f"--{option}", required=True)
     args = parser.parse_args()
-    if not args.qemu_prefix and not (args.qemu_source and args.qemu_build):
-        parser.error("provide either a runtime prefix or the QEMU source and build directories")
+    if not args.qemu_prefix and not (args.qemu_source and args.qemu_build and args.qemu_deps_prefix):
+        parser.error("provide either a runtime prefix or the QEMU source, build, and dependency prefix directories")
     package(args)
 
 

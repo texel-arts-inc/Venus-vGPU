@@ -1,21 +1,48 @@
 {
   "qemu": {
     "repository": "https://github.com/qemu/qemu.git",
-    "tag": "v11.1.3",
-    "revision": "005c61c0ef6f6ae615283440b4bb7be51b2c6ddd"
+    "tag": "v11.1.4",
+    "revision": "d82d183997549b1c62836a19621dad1cb48fbaf5"
   },
   "libfdt": {
     "repository": "https://github.com/dgibson/dtc.git",
-    "revision": "b6910bec11614980a21e46fbccc35934b671bd81"
+    "revision": "8f48565e5cfedc74d3f7512f1e0188e9d85dc1de",
+    "tag": "v1.8.1"
   },
   "darwin-pci-passthrough": {
     "repository": "https://github.com/scottjg/qemu-vfio-apple",
     "referenceRevision": "335a6f24229a5c985b63ea8ab001ae088786e3a4"
   },
-  "systemBuildLibraries": {
-    "glib": "https://gitlab.gnome.org/GNOME/glib",
-    "pixman": "https://gitlab.freedesktop.org/pixman/pixman",
-    "gettext": "https://www.gnu.org/software/gettext/",
-    "pcre2": "https://github.com/PCRE2Project/pcre2"
+  "sourceBuildLibraries": {
+    "glib": {
+      "version": "2.90.2",
+      "url": "https://download.gnome.org/sources/glib/2.90/glib-2.90.2.tar.xz",
+      "sha256": "edf473b4f5ee70a31d2410622ee605dc4a2c8c46dbc0ec53c9abbaf3960232fd"
+    },
+    "pixman": {
+      "url": "https://cairographics.org/releases/pixman-0.46.4.tar.gz",
+      "sha256": "d09c44ebc3bd5bee7021c79f922fe8fb2fb57f7320f55e97ff9914d2346a591c",
+      "version": "0.46.4"
+    },
+    "gettext": {
+      "url": "https://ftpmirror.gnu.org/gettext/gettext-1.0.tar.gz",
+      "sha256": "85d99b79c981a404874c02e0342176cf75c7698e2b51fe41031cf6526d974f1a",
+      "version": "1.0"
+    },
+    "pcre2": {
+      "url": "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.tar.bz2",
+      "sha256": "53c156e1ba416a20da8e65395daa132da0d80e76910424caca3fcdae7831d384",
+      "version": "10.49"
+    },
+    "libiconv": {
+      "url": "https://ftpmirror.gnu.org/libiconv/libiconv-1.19.tar.gz",
+      "sha256": "88dd96a8c0464eca144fc791ae60cd31cd8ee78321e67397e25fc095c4a19aa6",
+      "version": "1.19"
+    },
+    "zlib": {
+      "url": "https://zlib.net/zlib-1.3.2.tar.gz",
+      "sha256": "bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16",
+      "version": "1.3.2"
+    }
   }
 }
