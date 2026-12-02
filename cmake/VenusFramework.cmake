@@ -6,22 +6,26 @@ find_executable(VENUS_MESON NAMES meson REQUIRED)
 find_executable(VENUS_NINJA NAMES ninja REQUIRED)
 set(VENUS_MESA_PYTHONPATH "$ENV{PYTHONPATH}" CACHE STRING
     "Optional Python module search path for the Mesa build")
-set(VENUS_MESA_ARCHIVE "" CACHE FILEPATH "Optional local Mesa 26.3.0 release archive")
+set(VENUS_MESA_ARCHIVE "" CACHE FILEPATH "Optional local Mesa 26.3.1 release archive")
 set(VENUS_FRAMEWORK_DIR "${CMAKE_BINARY_DIR}/framework/Venus.framework")
 set(VENUS_MESA_SOURCE_DIR "${CMAKE_BINARY_DIR}/upstream/mesa")
 set(_mesa_binary_dir "${CMAKE_BINARY_DIR}/mesa-build")
 set(_mesa_icd "${_mesa_binary_dir}/src/virtio/vulkan/libvulkan_virtio.dylib")
-set(_mesa_patch "${PROJECT_SOURCE_DIR}/patches/mesa/darwin-venus.patch")
+set(_mesa_patches "${PROJECT_SOURCE_DIR}/patches/mesa/darwin-venus.patch"
+    "${PROJECT_SOURCE_DIR}/patches/mesa/shmem-pool.patch")
+string(JOIN "|" _mesa_patch_argument ${_mesa_patches})
+set(_mesa_pkgconfig_dir "${CMAKE_CURRENT_BINARY_DIR}/mesa-pkgconfig")
+file(MAKE_DIRECTORY "${_mesa_pkgconfig_dir}")
 
 if(VENUS_MESA_ARCHIVE)
     get_filename_component(_mesa_archive "${VENUS_MESA_ARCHIVE}" ABSOLUTE)
     set(_mesa_download URL "${_mesa_archive}"
-        URL_HASH SHA256=91d729aa68bb89e4ec857841300bbe922bcb3e52b1f97566ca83930d3b28343a
+        URL_HASH SHA256=4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 else()
     set(_mesa_download GIT_REPOSITORY https://gitlab.freedesktop.org/mesa/mesa.git
-        GIT_TAG mesa-26.3.0 GIT_SHALLOW TRUE GIT_SUBMODULES "" UPDATE_DISCONNECTED TRUE)
-    set(_mesa_revision 0a6fa60abb737d26ac8a316a4aad7c9ddf64f9e4)
+        GIT_TAG mesa-26.3.1 GIT_SHALLOW TRUE GIT_SUBMODULES "" UPDATE_DISCONNECTED TRUE)
+    set(_mesa_revision fec8830e9c94b1d67f3d8469467d5529fb2978cd)
 endif()
 
 ExternalProject_Add(venus-protocol-source
@@ -37,12 +41,14 @@ ExternalProject_Add(venus-protocol-source
 ExternalProject_Add(venus-mesa
     EXCLUDE_FROM_ALL TRUE
     ${_mesa_download}
+    LIST_SEPARATOR "|"
     SOURCE_DIR "${VENUS_MESA_SOURCE_DIR}"
     PATCH_COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=<SOURCE_DIR>" "-DGIT=${GIT_EXECUTABLE}"
         "-DEXPECTED=${_mesa_revision}" -P "${PROJECT_SOURCE_DIR}/cmake/VerifyRevision.cmake"
     COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=<SOURCE_DIR>" "-DGIT=${GIT_EXECUTABLE}"
-        "-DPATCH_FILES=${_mesa_patch}" -P "${PROJECT_SOURCE_DIR}/cmake/ApplyPatches.cmake"
+        "-DPATCH_FILES=${_mesa_patch_argument}" -P "${PROJECT_SOURCE_DIR}/cmake/ApplyPatches.cmake"
     CONFIGURE_COMMAND "${CMAKE_COMMAND}" -E env "PYTHONPATH=${VENUS_MESA_PYTHONPATH}"
+        "PKG_CONFIG_PATH=" "PKG_CONFIG_LIBDIR=${_mesa_pkgconfig_dir}"
         "${CMAKE_COMMAND}" "-DMESON=${VENUS_MESON}" "-DBINARY_DIR=<BINARY_DIR>"
         "-DSOURCE_DIR=<SOURCE_DIR>" -P "${PROJECT_SOURCE_DIR}/cmake/ConfigureMesa.cmake"
     BUILD_COMMAND "${CMAKE_COMMAND}" -E env "PYTHONPATH=${VENUS_MESA_PYTHONPATH}"
@@ -51,6 +57,7 @@ ExternalProject_Add(venus-mesa
     BUILD_BYPRODUCTS "${_mesa_icd}"
     INSTALL_COMMAND ""
 )
+ExternalProject_Add_StepDependencies(venus-mesa patch ${_mesa_patches})
 ExternalProject_Add_Step(venus-mesa stage-protocol
     COMMAND "${CMAKE_COMMAND}" "-DPROTOCOL=${CMAKE_BINARY_DIR}/upstream/venus-protocol"
         "-DMESA=<SOURCE_DIR>" -P "${PROJECT_SOURCE_DIR}/cmake/StageProtocol.cmake"
