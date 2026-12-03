@@ -7,6 +7,7 @@
 #define RV_POOL_ABI_VERSION 1
 #define RV_POOL_ALIGN (16U * 1024U)
 #define RV_POOL_ID_BYTES 16
+#define RV_POOL_ALLOC_DMABUF (1U << 0)
 struct rv_pool_query {
     __u32 version;          /* output: RV_POOL_ABI_VERSION */
     __u32 alignment;        /* output: RV_POOL_ALIGN */
@@ -15,8 +16,8 @@ struct rv_pool_query {
 };
 struct rv_pool_alloc {
     __u64 bytes;            /* input: positive multiple of alignment */
-    __s32 map_fd;           /* output: mmap lease fd, close when done */
-    __u32 reserved;
+    __s32 map_fd;           /* output: lease fd, close when done */
+    __u32 flags;           /* input: RV_POOL_ALLOC_* */
     __u64 offset;           /* output: absolute backing-file offset */
     __u64 length;           /* output: exact allocation length */
 };

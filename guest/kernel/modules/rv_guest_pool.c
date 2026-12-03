@@ -9,6 +9,8 @@
 #include <linux/file.h>
 #include <linux/anon_inodes.h>
 #include <linux/bitmap.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-map-ops.h>
 #include <linux/highmem.h>
 #include <linux/fdtable.h>
 #include <linux/overflow.h>
@@ -20,7 +22,9 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/pci.h>
 #include <linux/platform_device.h>
+#include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include "rv_guest_pool_uapi.h"
@@ -100,6 +104,90 @@ static int rv_lease_release(struct inode *ino, struct file *f)
 static const struct file_operations rv_lease_fops = {
 	.owner = THIS_MODULE, .release = rv_lease_release, .mmap = rv_lease_mmap,
 };
+/* The guest exposes one passed-through GPU. It can DMA to these ordinary
+ * coherent RAM pages through the Apple DMA companion. Keep the region leased
+ * until the GPU driver and every other holder have dropped their references.
+ */
+static int rv_dmabuf_attach(struct dma_buf *buf, struct dma_buf_attachment *attach)
+{
+	struct device *dev = attach->dev;
+
+	if (!dev_is_pci(dev) || !dev->driver || !dev_is_dma_coherent(dev))
+		return -EOPNOTSUPP;
+	if (strcmp(dev->driver->name, "nouveau") && strcmp(dev->driver->name, "nvidia"))
+		return -EOPNOTSUPP;
+	return 0;
+}
+
+static struct sg_table *rv_dmabuf_map(struct dma_buf_attachment *attach,
+				      enum dma_data_direction direction)
+{
+	struct rv_pool_lease *lease = attach->dmabuf->priv;
+	struct sg_table *table;
+	int ret;
+
+	table = kzalloc(sizeof(*table), GFP_KERNEL);
+	if (!table)
+		return ERR_PTR(-ENOMEM);
+
+	ret = sg_alloc_table_from_pages_segment(table, lease->pages,
+			lease->bytes >> PAGE_SHIFT, 0, lease->bytes,
+			dma_get_max_seg_size(attach->dev), GFP_KERNEL);
+	if (ret)
+		goto free_table;
+
+	ret = dma_map_sgtable(attach->dev, table, direction, 0);
+	if (ret)
+		goto free_sg;
+
+	return table;
+
+free_sg:
+	sg_free_table(table);
+free_table:
+	kfree(table);
+	return ERR_PTR(ret);
+}
+
+static void rv_dmabuf_unmap(struct dma_buf_attachment *attach,
+			    struct sg_table *table,
+			    enum dma_data_direction direction)
+{
+	dma_unmap_sgtable(attach->dev, table, direction, 0);
+	sg_free_table(table);
+	kfree(table);
+}
+
+static void rv_dmabuf_release(struct dma_buf *buf)
+{
+	rv_lease_free(buf->priv);
+}
+
+static const struct dma_buf_ops rv_dmabuf_ops = {
+	.attach = rv_dmabuf_attach,
+	.map_dma_buf = rv_dmabuf_map,
+	.unmap_dma_buf = rv_dmabuf_unmap,
+	.release = rv_dmabuf_release,
+};
+
+static struct file *rv_lease_export(struct rv_pool_lease *lease, u32 flags)
+{
+	DEFINE_DMA_BUF_EXPORT_INFO(info);
+	struct dma_buf *buf;
+
+	if (!(flags & RV_POOL_ALLOC_DMABUF))
+		return anon_inode_getfile("rv-guest-pool-lease", &rv_lease_fops,
+					  lease, O_RDWR);
+
+	info.exp_name = "venus_guest_coherent_ram";
+	info.ops = &rv_dmabuf_ops;
+	info.size = lease->bytes;
+	info.flags = O_RDWR;
+	info.priv = lease;
+	buf = dma_buf_export(&info);
+	return IS_ERR(buf) ? ERR_CAST(buf) : buf->file;
+}
+
 static int rv_pool_open(struct inode *ino, struct file *f)
 {
 	struct miscdevice *m = f->private_data;
@@ -170,25 +258,25 @@ static long rv_pool_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 	if (cmd != RV_POOL_IOC_ALLOC) return -ENOTTY;
 	if (copy_from_user(&a, (void __user *)arg, sizeof(a))) return -EFAULT;
 	if (!a.bytes || a.bytes > p->ram_size || a.bytes % RV_POOL_ALIGN ||
-	    !PAGE_ALIGNED(a.bytes)) return -EINVAL;
+	    !PAGE_ALIGNED(a.bytes) || (a.flags & ~RV_POOL_ALLOC_DMABUF)) return -EINVAL;
 	mutex_lock(&p->lock);
 	if (p->dying) { mutex_unlock(&p->lock); return -ENODEV; }
 	l = kzalloc(sizeof(*l), GFP_KERNEL);
 	if (!l) { mutex_unlock(&p->lock); return -ENOMEM; }
 	l->pool = p;
-	kref_get(&p->refs); /* lease lifetime extends through anon fd and VMAs */
+	kref_get(&p->refs); /* lease lifetime extends through exported references */
 	ret = rv_alloc_pages(p, a.bytes, l);
 	if (ret) { kref_put(&p->refs, rv_pool_release); kfree(l); mutex_unlock(&p->lock); return ret; }
 	if (l->offset < RV_POOL_FILE_HEADER || l->offset > p->file_size ||
 	    l->bytes > p->file_size - l->offset) {
 		rv_lease_free(l); mutex_unlock(&p->lock); return -ERANGE;
 	}
-	a.map_fd = -1; a.reserved = 0; a.offset = l->offset; a.length = l->bytes;
+	a.map_fd = -1; a.offset = l->offset; a.length = l->bytes;
 	/* Reserve the descriptor but install it only after userspace copy succeeds. */
 	fd = get_unused_fd_flags(O_CLOEXEC);
 	if (fd < 0) { rv_lease_free(l); mutex_unlock(&p->lock); return fd; }
 	{
-		struct file *lease_file = anon_inode_getfile("rv-guest-pool-lease", &rv_lease_fops, l, O_RDWR);
+		struct file *lease_file = rv_lease_export(l, a.flags);
 		if (IS_ERR(lease_file)) {
 			put_unused_fd(fd); rv_lease_free(l); mutex_unlock(&p->lock);
 			return PTR_ERR(lease_file);
@@ -312,5 +400,6 @@ static struct platform_driver rv_pool_driver = {
 		   .suppress_bind_attrs = true },
 };
 module_platform_driver(rv_pool_driver);
+MODULE_IMPORT_NS("DMA_BUF");
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Leased exporter for QEMU file-backed NUMA RAM");

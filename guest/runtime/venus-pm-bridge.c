@@ -206,11 +206,6 @@ int main(int argc, char **argv)
             active = true;
             vm_cookie = request.cookie;
             last_id = request.transition;
-            if (profile && !strcmp(profile, "nouveau")) {
-                reply.opcode = VENUS_PM_FAILED;
-                reply.status = EOPNOTSUPP;
-                break;
-            }
             if (renderer_connect(&renderer, account->pw_uid)) {
                 renderer.prepare_sent = true;
                 if (renderer_request(&renderer, &request, VENUS_PM_DRAINED)) {

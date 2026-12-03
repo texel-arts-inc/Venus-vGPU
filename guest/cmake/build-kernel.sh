@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 set -euo pipefail
 source_dir=$1 build=$2 make=$3 gcc=$4 jobs=$5 gpu=$6 linux=$7
-signing_key=$8 nvidia_archive=$9 nvidia_sha256=${10}
+signing_key=$8 nvidia_archive=$9 nvidia_sha256=${10} nvidia_open=${11}
 source "$source_dir/cmake/gpu-profiles.sh"
 mapfile -t profiles < <(guest_gpu_profiles "$gpu")
 (("${#profiles[@]}"))
@@ -51,7 +51,7 @@ config=("$linux/scripts/config" --file "$out/.config")
     --set-str SYSTEM_TRUSTED_KEYS "" \
     --disable MODULE_COMPRESS --disable MODULE_COMPRESS_ALL --disable RUST \
     --disable NOVA_CORE --disable NOVA_DRM --disable DRM_NOVA
-if [[ $gpu == nouveau ]]; then
+if [[ $gpu == nouveau || $gpu == multi || $gpu == multi-open ]]; then
     "${config[@]}" --module DRM_NOUVEAU
 else
     "${config[@]}" --disable DRM_NOUVEAU
@@ -105,15 +105,16 @@ for name in apple_dma venus_ivshmem rv_guest_pool; do
 done
 
 if [[ $gpu == nvidia || $gpu == multi ]]; then
-    # The runfile comes from the explicit local/download license flow. Build
-    # the open kernel modules included in the matching NVIDIA release.
+    # Extract the licensed user-mode inputs separately from the open kernel
+    # modules, which are built from the pinned matching source archive.
     actual_sha256=$(sha256sum "$nvidia_archive" | cut -d' ' -f1)
     test "$actual_sha256" = "${nvidia_sha256,,}"
     bash "$nvidia_archive" --extract-only --target "$nvidia"
-    "$make" -C "$nvidia/kernel-open" "-j$jobs" "CC=$gcc" \
-        "SYSSRC=$linux" "SYSOUT=$out" NV_KERNEL_MODULES="nvidia nvidia-modeset nvidia-drm" modules
+    "$make" -C "$nvidia_open" "-j$jobs" "CC=$gcc" \
+        "SYSSRC=$linux" "SYSOUT=$out" NV_BUILD_USER=venus NV_BUILD_HOST=builder \
+        "DATE=date -u -d @$SOURCE_DATE_EPOCH" NV_KERNEL_MODULES="nvidia nvidia-modeset nvidia-drm" modules
     for name in nvidia nvidia-modeset nvidia-drm; do
-        install -m 0644 "$nvidia/kernel-open/$name.ko" "$module_root/extra/"
+        install -m 0644 "$nvidia_open/kernel-open/$name.ko" "$module_root/extra/"
         sign_module "$module_root/extra/$name.ko"
     done
 fi

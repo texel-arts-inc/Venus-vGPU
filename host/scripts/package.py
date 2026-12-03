@@ -48,8 +48,7 @@ def verify_qemu(contents):
     command(helpers / "ivshmem-server", "-h")
 
 
-def create_dtb(contents, guest_resources, input_dtb):
-    dtb = guest_resources / "base.dtb"
+def create_dtb(contents, dtb, input_dtb, memory_mib):
     if input_dtb:
         shutil.copy2(input_file(input_dtb), dtb)
     else:
@@ -57,13 +56,13 @@ def create_dtb(contents, guest_resources, input_dtb):
             contents / "Helpers" / QEMU_HELPER,
             "-L", contents / "Resources/QEMU",
             "-nodefaults", "-machine", f"virt,accel=hvf,dumpdtb={dtb}",
-            "-cpu", "host", "-smp", "2", "-m", "3072",
-            "-object", "memory-backend-ram,id=ram0,size=1536M",
+            "-cpu", "host", "-smp", "2", "-m", str(memory_mib),
+            "-object", f"memory-backend-ram,id=ram0,size={memory_mib - 1536}M",
             "-object", "memory-backend-ram,id=pool,size=1536M",
             "-numa", "node,nodeid=0,cpus=0-1,memdev=ram0",
             "-numa", "node,nodeid=1,memdev=pool",
             "-display", "none", "-monitor", "none", "-serial", "none",
-            "-kernel", guest_resources / "Image",
+            "-kernel", dtb.parent / "Image",
         )
     with input_file(dtb).open("rb") as stream:
         if stream.read(4) != b"\xd0\x0d\xfe\xed":
@@ -140,7 +139,7 @@ def stage_icds(framework, args, licenses):
         shutil.copytree(args.native_icds / "licenses", licenses / "Native-Vulkan")
 
 
-def build(args, root, guest_inputs):
+def build(args, root, guest_inputs, vendors):
     contents = root / APP_BUNDLE / "Contents"
     helpers = contents / "Helpers"
     macos = contents / "MacOS"
@@ -213,7 +212,9 @@ def build(args, root, guest_inputs):
     guest_resources.mkdir()
     for source in guest_inputs:
         shutil.copy2(source, guest_resources / source.name)
-    create_dtb(contents, guest_resources, args.base_dtb)
+    create_dtb(contents, guest_resources / "base.dtb", args.base_dtb, 3072)
+    if "nouveau" in vendors:
+        create_dtb(contents, guest_resources / "base-nouveau.dtb", args.nouveau_base_dtb, 8192)
     stage_icds(framework, args, license_dir)
 
     codesign(framework, args.identity)
@@ -229,16 +230,22 @@ def package(args):
         raise ValueError("Set VENUS_GUEST_ARTIFACTS_DIR to the Linux guest build's guest/artifacts directory")
     guest_inputs = [input_file(args.guest / filename) for filename in GUEST_ARTIFACTS]
     input_file(args.guest / "guest-fedora-notices/Components.tsv")
+    vendors = set()
     profiles = args.guest / "gpu-profiles"
     if profiles.exists():
         guest_inputs.append(input_file(profiles))
         vendors = set(profiles.read_text().split())
         notices = args.guest / "guest-gpu-notices"
-        if vendors & {"amd", "intel"}:
+        if vendors & {"amd", "intel", "nouveau"}:
             input_file(notices / "linux-firmware-whence/WHENCE")
             input_file(notices / "linux-firmware-whence/LICENSE")
-            if not (notices / "Mesa").is_dir():
-                raise ValueError("Missing guest Mesa license notices")
+        if vendors & {"amd", "intel"} and not (notices / "Mesa").is_dir():
+            raise ValueError("Missing guest RADV and ANV license notices")
+        if "nouveau" in vendors:
+            guest_inputs.append(input_file(args.guest / "nouveau-swap.qcow2"))
+            if not (notices / "NVK").is_dir():
+                raise ValueError("Missing patched guest NVK license notices")
+            input_file(notices / "nvidia-gpu-firmware/LICENCE.nvidia")
         if "amd" in vendors:
             input_file(notices / "amd-gpu-firmware/LICENSE.amdgpu")
         if "intel" in vendors:
@@ -252,7 +259,7 @@ def package(args):
     with tempfile.TemporaryDirectory(prefix="venus-package-", dir=output.parent) as temp:
         work = Path(temp)
         root = work / "root"
-        build(args, root, guest_inputs)
+        build(args, root, guest_inputs, vendors)
         components = work / "components.plist"
         with components.open("wb") as stream:
             plistlib.dump([
@@ -312,7 +319,7 @@ def main():
     for option in ("output", "app", "app-info", "app-entitlements", "driver",
                    "driver-entitlements", "launcher", "framework", "loader-dir", "loader-source", "device-probe"):
         parser.add_argument(f"--{option}", type=Path, required=True)
-    for option in ("guest", "base-dtb", "edk2-firmware", "app-profile", "driver-profile", "qemu-prefix",
+    for option in ("guest", "base-dtb", "nouveau-base-dtb", "edk2-firmware", "app-profile", "driver-profile", "qemu-prefix",
                    "qemu-source", "qemu-build", "qemu-deps-prefix", "mesa-licenses", "native-icds"):
         parser.add_argument(f"--{option}", type=lambda value: Path(value) if value else None)
     for option in ("identity", "installer-identity", "identifier", "version"):

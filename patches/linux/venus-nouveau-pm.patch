@@ -1,0 +1,1275 @@
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/core/memory.h b/drivers/gpu/drm/nouveau/include/nvkm/core/memory.h
+index fc0f389..a34e347 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/core/memory.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/core/memory.h
+@@ -44,6 +44,7 @@ struct nvkm_memory_func {
+ struct nvkm_memory_ptrs {
+ 	u32 (*rd32)(struct nvkm_memory *, u64 offset);
+ 	void (*wr32)(struct nvkm_memory *, u64 offset, u32 data);
++	void (*wr64_relaxed)(struct nvkm_memory *, u64 offset, u64 data);
+ };
+ 
+ void nvkm_memory_ctor(const struct nvkm_memory_func *, struct nvkm_memory *);
+diff --git a/drivers/gpu/drm/nouveau/include/nvkm/subdev/instmem.h b/drivers/gpu/drm/nouveau/include/nvkm/subdev/instmem.h
+index db835cf..d4e9680 100644
+--- a/drivers/gpu/drm/nouveau/include/nvkm/subdev/instmem.h
++++ b/drivers/gpu/drm/nouveau/include/nvkm/subdev/instmem.h
+@@ -9,6 +9,7 @@ struct nvkm_instmem {
+ 	struct nvkm_subdev subdev;
+ 
+ 	bool suspend;
++	bool venus_track_pt_writes;
+ 
+ 	spinlock_t lock;
+ 	struct list_head list;
+diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.c b/drivers/gpu/drm/nouveau/nouveau_bo.c
+index 6dcb925..79a953c 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.c
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.c
+@@ -28,6 +28,7 @@
+  */
+ 
+ #include <linux/dma-mapping.h>
++#include <linux/vmalloc.h>
+ #include <drm/ttm/ttm_tt.h>
+ 
+ #include "nouveau_drv.h"
+@@ -43,6 +44,11 @@
+ #include <nvif/class.h>
+ #include <nvif/if500b.h>
+ #include <nvif/if900b.h>
++#include <nvif/if900d.h>
++#include <core/mm.h>
++#include <subdev/fb.h>
++#include <subdev/instmem/priv.h>
++#include <subdev/mmu.h>
+ 
+ static int nouveau_ttm_tt_bind(struct ttm_device *bdev, struct ttm_tt *ttm,
+ 			       struct ttm_resource *reg);
+@@ -355,6 +361,7 @@ nouveau_bo_init(struct nouveau_bo *nvbo, u64 size, int align, u32 domain,
+ 
+ 	nouveau_bo_placement_set(nvbo, domain, 0);
+ 	INIT_LIST_HEAD(&nvbo->io_reserve_lru);
++	INIT_LIST_HEAD(&nvbo->venus_saved);
+ 
+ 	ret = ttm_bo_init_reserved(nvbo->bo.bdev, &nvbo->bo, type,
+ 				   &nvbo->placement, align >> PAGE_SHIFT, &ctx,
+@@ -886,10 +893,16 @@ nouveau_ttm_tt_unbind(struct ttm_device *bdev, struct ttm_tt *ttm)
+ static void
+ nouveau_bo_evict_flags(struct ttm_buffer_object *bo, struct ttm_placement *pl)
+ {
++	struct nouveau_drm *drm = nouveau_bdev(bo->bdev);
+ 	struct nouveau_bo *nvbo = nouveau_bo(bo);
+ 
+ 	switch (bo->resource->mem_type) {
+ 	case TTM_PL_VRAM:
++		nvbo->venus_evicting = current == READ_ONCE(drm->venus_evict_task);
++		if (nvbo->venus_evicting) {
++			nouveau_bo_placement_set(nvbo, NOUVEAU_GEM_DOMAIN_CPU, 0);
++			break;
++		}
+ 		nouveau_bo_placement_set(nvbo, NOUVEAU_GEM_DOMAIN_GART,
+ 					 NOUVEAU_GEM_DOMAIN_CPU);
+ 		break;
+@@ -980,8 +993,10 @@ nouveau_bo_move_m2mf(struct ttm_buffer_object *bo, int evict,
+ 	 * software copy, which might take several minutes to finish.
+ 	 */
+ 	nouveau_fence_wait(fence, false, false);
+-	ret = ttm_bo_move_accel_cleanup(bo, &fence->base, evict, false,
+-					new_reg);
++	ret = ttm_bo_move_accel_cleanup(bo, &fence->base,
++					evict || current == READ_ONCE(drm->venus_evict_task) ||
++					current == READ_ONCE(drm->venus_restore_task),
++					false, new_reg);
+ 	nouveau_fence_unref(&fence);
+ 
+ out_unlock:
+@@ -1141,6 +1156,441 @@ nouveau_bo_vm_cleanup(struct ttm_buffer_object *bo,
+ 	*old_tile = new_tile;
+ }
+ 
++void gp100_vmm_venus_checkpoint_begin(void);
++void gp100_vmm_venus_checkpoint_end(void);
++
++static void nouveau_venus_backup_tt(struct nouveau_drm *drm, struct nouveau_bo *nvbo)
++{
++	struct ttm_buffer_object *bo = &nvbo->bo;
++	int ret;
++
++	nvbo->venus_evicting = false;
++	if (bo->base.dev)
++		drm_gem_object_get(&bo->base);
++	else
++		kref_get(&bo->kref);
++	list_add_tail(&nvbo->venus_saved, &drm->venus_saved_vram);
++	/*
++	 * The copy-engine fence completed before the TT-to-system hop.
++	 * Back the pages with shmem and release their DMA mappings before
++	 * staging the next allocation.
++	 */
++	ret = ttm_tt_swapout(bo->bdev, bo->ttm, GFP_KERNEL);
++	if (ret < 0)
++		drm->venus_backup_error = ret;
++}
++
++static int nouveau_venus_copy_pin(struct nouveau_bo *nvbo, bool restore)
++{
++	struct ttm_buffer_object *bo = &nvbo->bo;
++	struct ttm_bo_kmap_obj temporary;
++	struct ttm_bo_kmap_obj *mapping = &nvbo->kmap;
++	struct ttm_operation_ctx ctx = { };
++	bool iomem;
++	void *mapping_ptr;
++	int ret;
++
++	ret = ttm_bo_wait_ctx(bo, &ctx);
++	if (ret)
++		return ret;
++	/* A second TTM kunmap frees the resource's BAR reservation, even
++	 * when a kernel client such as the fence code still uses it.
++	 */
++	if (!mapping->virtual) {
++		if (bo->resource->bus.offset || bo->resource->bus.addr)
++			return -EBUSY;
++		ret = ttm_bo_kmap(bo, 0, PFN_UP(bo->base.size), &temporary);
++		if (ret)
++			return ret;
++		mapping = &temporary;
++	}
++	mapping_ptr = ttm_kmap_obj_virtual(mapping, &iomem);
++	if (restore && iomem)
++		memcpy_toio((__force void __iomem *)mapping_ptr,
++			    nvbo->venus_pin_backup, bo->base.size);
++	else if (restore)
++		memcpy(mapping_ptr, nvbo->venus_pin_backup, bo->base.size);
++	else if (iomem)
++		memcpy_fromio(nvbo->venus_pin_backup,
++			      (__force void __iomem *)mapping_ptr, bo->base.size);
++	else
++		memcpy(nvbo->venus_pin_backup, mapping_ptr, bo->base.size);
++	if (restore)
++		wmb();
++	if (mapping == &temporary)
++		ttm_bo_kunmap(mapping);
++	return 0;
++}
++
++static void nouveau_venus_put_saved(struct nouveau_bo *nvbo)
++{
++	kvfree(nvbo->venus_pin_backup);
++	nvbo->venus_pin_backup = NULL;
++	list_del_init(&nvbo->venus_saved);
++	if (nvbo->bo.base.dev)
++		drm_gem_object_put(&nvbo->bo.base);
++	else
++		ttm_bo_fini(&nvbo->bo);
++}
++
++static int nouveau_venus_save_pinned(struct nouveau_drm *drm, u64 *bytes)
++{
++	struct ttm_device *bdev = &drm->ttm.bdev;
++	struct ttm_lru_item *item;
++	struct nouveau_bo *nvbo;
++	int ret = 0;
++
++	spin_lock(&bdev->lru_lock);
++	list_for_each_entry(item, &bdev->unevictable, link) {
++		struct ttm_resource *res;
++		struct ttm_buffer_object *bo;
++
++		if (!ttm_lru_item_is_res(item))
++			continue;
++		res = ttm_lru_item_to_res(item);
++		if (res->mem_type != TTM_PL_VRAM)
++			continue;
++		bo = res->bo;
++		if (bo->destroy != nouveau_bo_del_ttm ||
++		    !kref_get_unless_zero(bo->base.dev ? &bo->base.refcount : &bo->kref)) {
++			drm_info(drm->dev, "Venus unhandled pinned BO bytes=%llu pin_count=%u type=%d destructor=%ps\n",
++				 (unsigned long long)res->size, bo->pin_count, bo->type, bo->destroy);
++			ret = -EBUSY;
++			break;
++		}
++		nvbo = nouveau_bo(bo);
++		list_add_tail(&nvbo->venus_saved, &drm->venus_saved_vram);
++	}
++	spin_unlock(&bdev->lru_lock);
++	if (ret)
++		return ret;
++
++	list_for_each_entry(nvbo, &drm->venus_saved_vram, venus_saved) {
++		struct ttm_buffer_object *bo = &nvbo->bo;
++
++		ret = ttm_bo_reserve(bo, false, false, NULL);
++		if (ret)
++			return ret;
++		if (bo->resource->mem_type != TTM_PL_VRAM) {
++			ttm_bo_unreserve(bo);
++			continue;
++		}
++		nvbo->venus_pin_backup = kvmalloc(bo->base.size, GFP_KERNEL);
++		if (!nvbo->venus_pin_backup) {
++			ttm_bo_unreserve(bo);
++			return -ENOMEM;
++		}
++		ret = nouveau_venus_copy_pin(nvbo, false);
++		drm_info(drm->dev, "Venus pinned BO backup bytes=%llu ret=%d\n",
++			 (unsigned long long)bo->resource->size, ret);
++		*bytes += bo->resource->size;
++		ttm_bo_unreserve(bo);
++		if (ret) {
++			kvfree(nvbo->venus_pin_backup);
++			nvbo->venus_pin_backup = NULL;
++			return ret;
++		}
++	}
++	return 0;
++}
++
++void nouveau_venus_release_vram(struct nouveau_drm *drm)
++{
++	struct nouveau_bo *nvbo, *next;
++
++	list_for_each_entry_safe(nvbo, next, &drm->venus_saved_vram, venus_saved)
++		nouveau_venus_put_saved(nvbo);
++}
++
++int nouveau_venus_restore_vram(struct nouveau_drm *drm)
++{
++	struct ttm_operation_ctx ctx = { };
++	struct nouveau_bo *nvbo, *next;
++	int ret = 0;
++
++	gp100_vmm_venus_checkpoint_begin();
++	WRITE_ONCE(drm->venus_restore_task, current);
++	list_for_each_entry_safe(nvbo, next, &drm->venus_saved_vram, venus_saved) {
++		struct ttm_buffer_object *bo = &nvbo->bo;
++
++		ret = ttm_bo_reserve(bo, false, false, NULL);
++		if (ret)
++			break;
++		if (nvbo->venus_pin_backup) {
++			ret = nouveau_venus_copy_pin(nvbo, true);
++		} else if (bo->resource->mem_type != TTM_PL_VRAM) {
++			nouveau_bo_placement_set(nvbo, NOUVEAU_GEM_DOMAIN_VRAM, 0);
++			ret = ttm_bo_validate(bo, &nvbo->placement, &ctx);
++			if (!ret)
++				ret = ttm_bo_wait_ctx(bo, &ctx);
++		}
++		ttm_bo_unreserve(bo);
++		if (ret)
++			break;
++		nouveau_venus_put_saved(nvbo);
++	}
++	WRITE_ONCE(drm->venus_restore_task, NULL);
++	gp100_vmm_venus_checkpoint_end();
++	return ret;
++}
++
++/* Keep the temporary mappings and the destination separate from saved state. */
++struct nouveau_venus_dma_entry {
++	struct nvkm_memory *source;
++	u32 offset;
++	u32 size;
++};
++
++struct nouveau_venus_dma_batch {
++	unsigned int count;
++	struct nouveau_venus_dma_entry entries[];
++};
++
++#define VENUS_DMA_BATCH_OBJECTS 8192
++
++static struct nouveau_venus_dma_batch *
++nouveau_venus_dma_collect(struct nvkm_instmem *imem, u32 *total)
++{
++	struct nouveau_venus_dma_batch *batch;
++	struct nvkm_instobj *iobj;
++
++	batch = kvzalloc(struct_size(batch, entries, VENUS_DMA_BATCH_OBJECTS), GFP_KERNEL);
++	if (!batch)
++		return NULL;
++
++	/* In this diagnostic, qualification is limited to page-table allocations. */
++	spin_lock(&imem->lock);
++	list_for_each_entry(iobj, &imem->list, head) {
++		struct nvkm_memory *memory = &iobj->memory;
++		u64 size = nvkm_memory_size(memory);
++		struct nouveau_venus_dma_entry *entry;
++
++		if (batch->count == VENUS_DMA_BATCH_OBJECTS)
++			break;
++		if (!iobj->preserve || !iobj->venus_page_table ||
++		    nvkm_memory_target(memory) != NVKM_MEM_TARGET_VRAM ||
++		    size != PAGE_SIZE || !PAGE_ALIGNED(nvkm_memory_addr(memory)) ||
++		    (nvkm_memory_addr(memory) >> NVKM_RAM_MM_SHIFT) > U32_MAX ||
++		    size > SZ_32M - *total || !kref_get_unless_zero(&memory->kref))
++			continue;
++		WRITE_ONCE(iobj->venus_pt_changed, false);
++		entry = &batch->entries[batch->count++];
++		entry->source = memory;
++		entry->offset = *total;
++		entry->size = size;
++		*total += size;
++	}
++	spin_unlock(&imem->lock);
++	return batch;
++}
++
++void nouveau_venus_dma_release(struct nouveau_drm *drm)
++{
++	struct nouveau_venus_dma_batch *batch = drm->venus_dma_batch;
++	unsigned int i;
++
++	if (!batch)
++		return;
++	WRITE_ONCE(nvxx_device(drm)->imem->venus_track_pt_writes, false);
++	for (i = 0; i < batch->count; i++) {
++		struct nvkm_memory *source = batch->entries[i].source;
++		struct nvkm_instobj *iobj = container_of(source, struct nvkm_instobj, memory);
++
++		kvfree(iobj->venus_dma_snapshot);
++		iobj->venus_dma_snapshot = NULL;
++		nvkm_memory_unref(&batch->entries[i].source);
++	}
++	kvfree(batch);
++	drm->venus_dma_batch = NULL;
++}
++
++/* One tightly packed, read-only alias over referenced VRAM page tables. */
++struct nouveau_venus_dma_alias {
++	struct nvkm_memory memory;
++	u64 size;
++};
++
++static enum nvkm_memory_target nouveau_venus_dma_alias_target(struct nvkm_memory *memory)
++{
++	return NVKM_MEM_TARGET_VRAM;
++}
++
++static u8 nouveau_venus_dma_alias_page(struct nvkm_memory *memory)
++{
++	return PAGE_SHIFT;
++}
++
++static u64 nouveau_venus_dma_alias_size(struct nvkm_memory *memory)
++{
++	return container_of(memory, struct nouveau_venus_dma_alias, memory)->size;
++}
++
++static const struct nvkm_memory_func nouveau_venus_dma_alias_func = {
++	.target = nouveau_venus_dma_alias_target,
++	.page = nouveau_venus_dma_alias_page,
++	.size = nouveau_venus_dma_alias_size,
++};
++
++static int
++nouveau_venus_dma_map(struct nouveau_venus_dma_batch *batch, struct nvkm_vmm *vmm,
++		      struct nvkm_vma *vma)
++{
++	struct nouveau_venus_dma_alias *alias;
++	struct nvkm_mm_node *nodes;
++	struct nvkm_memory *memory;
++	struct gf100_vmm_map_v0 args = { .ro = 1 };
++	struct nvkm_vmm_map map = {};
++	unsigned int i;
++	int ret;
++
++	alias = kzalloc_obj(*alias);
++	if (!alias)
++		return -ENOMEM;
++	nodes = kvcalloc(batch->count, sizeof(*nodes), GFP_KERNEL);
++	if (!nodes) {
++		kfree(alias);
++		return -ENOMEM;
++	}
++
++	for (i = 0; i < batch->count; i++) {
++		const struct nouveau_venus_dma_entry *entry = &batch->entries[i];
++
++		nodes[i].offset = nvkm_memory_addr(entry->source) >> NVKM_RAM_MM_SHIFT;
++		nodes[i].length = entry->size >> NVKM_RAM_MM_SHIFT;
++		if (i + 1 < batch->count)
++			nodes[i].next = &nodes[i + 1];
++	}
++	alias->size = vma->size;
++	memory = &alias->memory;
++	nvkm_memory_ctor(&nouveau_venus_dma_alias_func, memory);
++	map.memory = memory;
++	map.mem = nodes;
++	ret = nvkm_vmm_map(vmm, vma, &args, sizeof(args), &map);
++	nvkm_memory_unref(&memory);
++	kvfree(nodes);
++	return ret;
++}
++
++int nouveau_venus_dma_stage(struct nouveau_drm *drm)
++{
++	struct nvkm_device *device = nvxx_device(drm);
++	struct nouveau_channel *chan = drm->cechan;
++	struct nouveau_venus_dma_batch *batch;
++	struct nouveau_bo *host = NULL;
++	struct nouveau_vma *host_vma = NULL;
++	struct nvkm_vmm *vmm;
++	struct nvkm_vma *alias_vma = NULL;
++	u32 total = 0;
++	unsigned int i;
++	u64 started;
++	int ret;
++
++	if (!device->imem || !chan || chan != drm->ttm.chan ||
++	    drm->ttm.move != nve0_bo_move_copy || drm->venus_dma_batch)
++		return -EOPNOTSUPP;
++
++	started = ktime_get_ns();
++	batch = nouveau_venus_dma_collect(device->imem, &total);
++	if (!batch)
++		return -ENOMEM;
++	drm->venus_dma_batch = batch;
++	WRITE_ONCE(device->imem->venus_track_pt_writes, true);
++	if (!total) {
++		ret = -ENODATA;
++		goto out_batch;
++	}
++
++	vmm = nvkm_uvmm_search(chan->cli->base.object.priv,
++			     nvif_handle(&chan->vmm->vmm.object));
++	if (IS_ERR(vmm)) {
++		ret = PTR_ERR(vmm);
++		goto out_batch;
++	}
++	ret = nouveau_bo_new_map_gpu(chan->cli,
++				    NOUVEAU_GEM_DOMAIN_GART | NOUVEAU_GEM_DOMAIN_COHERENT,
++				    total, &host, &host_vma);
++	if (ret)
++		goto out;
++	ret = nvkm_vmm_get(vmm, PAGE_SHIFT, total, &alias_vma);
++	if (ret)
++		goto out;
++	ret = nouveau_venus_dma_map(batch, vmm, alias_vma);
++	if (ret)
++		goto out;
++	drm_info(drm->dev, "Venus DMA checkpoint: queueing packed %u bytes in %u page tables\n",
++		 total, batch->count);
++	mutex_lock(&chan->cli->mutex);
++	ret = nve0_bo_copy_pages(chan, alias_vma->addr, host_vma->addr, total >> PAGE_SHIFT);
++	if (!ret)
++		ret = nouveau_channel_idle(chan);
++	if (atomic_read(&chan->killed))
++		ret = -EIO;
++	mutex_unlock(&chan->cli->mutex);
++	if (ret)
++		goto out;
++
++	nouveau_bo_sync_for_cpu(host);
++	for (i = 0; i < batch->count; i++) {
++		struct nouveau_venus_dma_entry *entry = &batch->entries[i];
++		struct nvkm_instobj *iobj = container_of(entry->source, struct nvkm_instobj, memory);
++
++		iobj->venus_dma_snapshot = kvmalloc(entry->size, GFP_KERNEL);
++		if (!iobj->venus_dma_snapshot) {
++			ret = -ENOMEM;
++			goto out;
++		}
++		memcpy(iobj->venus_dma_snapshot, host->kmap.virtual + entry->offset, entry->size);
++	}
++	drm_info(drm->dev, "Venus DMA checkpoint: staged %u bytes in %u objects in %llu us\n",
++		 total, batch->count, div_u64(ktime_get_ns() - started, 1000));
++out:
++	nvkm_vmm_put(vmm, &alias_vma);
++	nouveau_vma_del(&host_vma);
++	nouveau_bo_unpin_del(&host);
++	nvkm_vmm_unref(&vmm);
++	if (!ret)
++		return 0;
++out_batch:
++	nouveau_venus_dma_release(drm);
++	return ret;
++}
++
++int nouveau_venus_save_vram(struct nouveau_drm *drm)
++{
++	struct ttm_resource_manager *man =
++		ttm_manager_type(&drm->ttm.bdev, TTM_PL_VRAM);
++	int ret;
++
++	if (!man || !list_empty(&drm->venus_saved_vram))
++		return -EBUSY;
++
++	drm->venus_backup_error = 0;
++	gp100_vmm_venus_checkpoint_begin();
++	WRITE_ONCE(drm->venus_evict_task, current);
++	ret = ttm_resource_manager_evict_all(&drm->ttm.bdev, man);
++	WRITE_ONCE(drm->venus_evict_task, NULL);
++	gp100_vmm_venus_checkpoint_end();
++	return ret ?: drm->venus_backup_error;
++}
++
++int nouveau_venus_save_pinned_vram(struct nouveau_drm *drm)
++{
++	struct ttm_resource_manager *man =
++		ttm_manager_type(&drm->ttm.bdev, TTM_PL_VRAM);
++	u64 pinned = 0;
++	int ret;
++
++	if (!ttm_resource_manager_usage(man))
++		return 0;
++	ret = nouveau_venus_save_pinned(drm, &pinned);
++	drm_info(drm->dev, "Venus pinned VRAM backup: %llu of %llu bytes\n",
++		 (unsigned long long)pinned,
++		 (unsigned long long)ttm_resource_manager_usage(man));
++	if (!ret && pinned != ttm_resource_manager_usage(man))
++		ret = -EBUSY;
++	return ret;
++}
++
+ static int
+ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
+ 		struct ttm_operation_ctx *ctx,
+@@ -1154,6 +1604,9 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
+ 	struct nouveau_drm_tile *new_tile = NULL;
+ 	int ret = 0;
+ 
++	if (current == READ_ONCE(drm->venus_evict_task) && drm->venus_backup_error)
++		return drm->venus_backup_error;
++
+ 	if (new_reg->mem_type == TTM_PL_TT) {
+ 		ret = nouveau_ttm_tt_bind(bo->bdev, bo->ttm, new_reg);
+ 		if (ret)
+@@ -1190,6 +1643,8 @@ nouveau_bo_move(struct ttm_buffer_object *bo, bool evict,
+ 		nouveau_ttm_tt_unbind(bo->bdev, bo->ttm);
+ 		ttm_resource_free(bo, &bo->resource);
+ 		ttm_bo_assign_mem(bo, new_reg);
++		if (current == READ_ONCE(drm->venus_evict_task) && nvbo->venus_evicting)
++			nouveau_venus_backup_tt(drm, nvbo);
+ 		goto out;
+ 	}
+ 
+diff --git a/drivers/gpu/drm/nouveau/nouveau_bo.h b/drivers/gpu/drm/nouveau/nouveau_bo.h
+index 6c26bee..ee85a23 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_bo.h
++++ b/drivers/gpu/drm/nouveau/nouveau_bo.h
+@@ -20,6 +20,9 @@ struct nouveau_bo {
+ 	struct ttm_bo_kmap_obj kmap;
+ 	struct list_head head;
+ 	struct list_head io_reserve_lru;
++	struct list_head venus_saved;
++	bool venus_evicting;
++	void *venus_pin_backup;
+ 
+ 	/* protected by ttm_bo_reserve() */
+ 	struct drm_file *reserved_by;
+@@ -63,6 +66,12 @@ nouveau_bo_fini(struct nouveau_bo *bo)
+ extern struct ttm_device_funcs nouveau_bo_driver;
+ 
+ void nouveau_bo_move_init(struct nouveau_drm *);
++int nouveau_venus_dma_stage(struct nouveau_drm *drm);
++void nouveau_venus_dma_release(struct nouveau_drm *drm);
++int nouveau_venus_save_vram(struct nouveau_drm *drm);
++int nouveau_venus_save_pinned_vram(struct nouveau_drm *drm);
++int nouveau_venus_restore_vram(struct nouveau_drm *drm);
++void nouveau_venus_release_vram(struct nouveau_drm *drm);
+ struct nouveau_bo *nouveau_bo_alloc(struct nouveau_cli *, u64 *size, int *align,
+ 				    u32 domain, u32 tile_mode, u32 tile_flags, bool internal);
+ int  nouveau_bo_init(struct nouveau_bo *, u64 size, int align, u32 domain,
+@@ -128,6 +137,7 @@ int nvc0_bo_move_m2mf(struct nouveau_channel *, struct ttm_buffer_object *,
+ int nvc0_bo_move_copy(struct nouveau_channel *, struct ttm_buffer_object *,
+ 		      struct ttm_resource *, struct ttm_resource *);
+ 
++int nve0_bo_copy_pages(struct nouveau_channel *, u64 source, u64 target, u32 pages);
+ int nve0_bo_move_init(struct nouveau_channel *, u32);
+ int nve0_bo_move_copy(struct nouveau_channel *, struct ttm_buffer_object *,
+ 		      struct ttm_resource *, struct ttm_resource *);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_boa0b5.c b/drivers/gpu/drm/nouveau/nouveau_boa0b5.c
+index dff2ae0..ae056d6 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_boa0b5.c
++++ b/drivers/gpu/drm/nouveau/nouveau_boa0b5.c
+@@ -35,10 +35,8 @@
+ #include <nvhw/class/cla0b5.h>
+ 
+ int
+-nve0_bo_move_copy(struct nouveau_channel *chan, struct ttm_buffer_object *bo,
+-		  struct ttm_resource *old_reg, struct ttm_resource *new_reg)
++nve0_bo_copy_pages(struct nouveau_channel *chan, u64 source, u64 target, u32 pages)
+ {
+-	struct nouveau_mem *mem = nouveau_mem(old_reg);
+ 	struct nvif_push *push = &chan->chan.push;
+ 	int ret;
+ 
+@@ -47,18 +45,18 @@ nve0_bo_move_copy(struct nouveau_channel *chan, struct ttm_buffer_object *bo,
+ 		return ret;
+ 
+ 	PUSH_MTHD(push, NVA0B5, OFFSET_IN_UPPER,
+-		  NVVAL(NVA0B5, OFFSET_IN_UPPER, UPPER, upper_32_bits(mem->vma[0].addr)),
++		  NVVAL(NVA0B5, OFFSET_IN_UPPER, UPPER, upper_32_bits(source)),
+ 
+-				OFFSET_IN_LOWER, lower_32_bits(mem->vma[0].addr),
++				OFFSET_IN_LOWER, lower_32_bits(source),
+ 
+ 				OFFSET_OUT_UPPER,
+-		  NVVAL(NVA0B5, OFFSET_OUT_UPPER, UPPER, upper_32_bits(mem->vma[1].addr)),
++		  NVVAL(NVA0B5, OFFSET_OUT_UPPER, UPPER, upper_32_bits(target)),
+ 
+-				OFFSET_OUT_LOWER, lower_32_bits(mem->vma[1].addr),
++				OFFSET_OUT_LOWER, lower_32_bits(target),
+ 				PITCH_IN, PAGE_SIZE,
+ 				PITCH_OUT, PAGE_SIZE,
+ 				LINE_LENGTH_IN, PAGE_SIZE,
+-				LINE_COUNT, PFN_UP(new_reg->size));
++				LINE_COUNT, pages);
+ 
+ 	PUSH_IMMD(push, NVA0B5, LAUNCH_DMA,
+ 		  NVDEF(NVA0B5, LAUNCH_DMA, DATA_TRANSFER_TYPE, NON_PIPELINED) |
+@@ -75,6 +73,16 @@ nve0_bo_move_copy(struct nouveau_channel *chan, struct ttm_buffer_object *bo,
+ 	return 0;
+ }
+ 
++int
++nve0_bo_move_copy(struct nouveau_channel *chan, struct ttm_buffer_object *bo,
++		  struct ttm_resource *old_reg, struct ttm_resource *new_reg)
++{
++	struct nouveau_mem *mem = nouveau_mem(old_reg);
++
++	return nve0_bo_copy_pages(chan, mem->vma[0].addr, mem->vma[1].addr,
++				 PFN_UP(new_reg->size));
++}
++
+ int
+ nve0_bo_move_init(struct nouveau_channel *chan, u32 handle)
+ {
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drm.c b/drivers/gpu/drm/nouveau/nouveau_drm.c
+index 6424d0f..e7f463d 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_drm.c
+@@ -587,6 +587,8 @@ nouveau_drm_device_fini(struct nouveau_drm *drm)
+ 	struct drm_device *dev = drm->dev;
+ 	struct nouveau_cli *cli, *temp_cli;
+ 
++	nouveau_venus_release_vram(drm);
++
+ 	if (nouveau_pmops_runtime()) {
+ 		pm_runtime_get_sync(dev->dev);
+ 		pm_runtime_forbid(dev->dev);
+@@ -749,6 +751,7 @@ nouveau_drm_device_new(const struct drm_driver *drm_driver, struct device *paren
+ 	drm = kzalloc_obj(*drm);
+ 	if (!drm)
+ 		return ERR_PTR(-ENOMEM);
++	INIT_LIST_HEAD(&drm->venus_saved_vram);
+ 
+ 	drm->nvkm = device;
+ 
+@@ -946,12 +949,34 @@ nouveau_drm_remove(struct pci_dev *pdev)
+ }
+ 
+ static int
+-nouveau_do_suspend(struct nouveau_drm *drm, bool runtime)
++nouveau_do_suspend(struct nouveau_drm *drm, bool runtime, bool *managed_started)
+ {
+ 	struct drm_device *dev = drm->dev;
+ 	struct ttm_resource_manager *man;
+ 	int ret;
+ 
++	man = ttm_manager_type(&drm->ttm.bdev, TTM_PL_VRAM);
++	if (managed_started) {
++		/* Venus drained the renderer. Keep it resumable if VRAM cannot
++		 * be evacuated before any engines are suspended.
++		 */
++		if (!man)
++			return -ENODEV;
++		drm_info(dev, "Venus preparing %llu bytes of VRAM for suspend\n",
++			 (unsigned long long)ttm_resource_manager_usage(man));
++		ret = nouveau_venus_save_vram(drm);
++		if (ret) {
++			int restore = nouveau_venus_restore_vram(drm);
++
++			if (restore) {
++				*managed_started = true;
++				return restore;
++			}
++			return ret;
++		}
++		*managed_started = true;
++	}
++
+ 	nouveau_svm_suspend(drm);
+ 	nouveau_dmem_suspend(drm);
+ 	nouveau_led_suspend(dev);
+@@ -965,8 +990,8 @@ nouveau_do_suspend(struct nouveau_drm *drm, bool runtime)
+ 
+ 	NV_DEBUG(drm, "evicting buffers...\n");
+ 
+-	man = ttm_manager_type(&drm->ttm.bdev, TTM_PL_VRAM);
+-	ttm_resource_manager_evict_all(&drm->ttm.bdev, man);
++	if (!managed_started)
++		ttm_resource_manager_evict_all(&drm->ttm.bdev, man);
+ 
+ 	NV_DEBUG(drm, "waiting for kernel channels to go idle...\n");
+ 	if (drm->cechan) {
+@@ -981,16 +1006,32 @@ nouveau_do_suspend(struct nouveau_drm *drm, bool runtime)
+ 			goto fail_display;
+ 	}
+ 
++	/* Some pinned buffers hold the fence sequence written above. */
++	if (managed_started) {
++		ret = nouveau_venus_save_pinned_vram(drm);
++		if (ret)
++			goto fail_display;
++	}
++
++	if (managed_started) {
++		ret = nouveau_venus_dma_stage(drm);
++		if (ret) {
++			drm_err(dev, "Venus DMA checkpoint staging failed: %d\n", ret);
++			goto fail_display;
++		}
++	}
++
+ 	NV_DEBUG(drm, "suspending fence...\n");
+ 	if (drm->fence && nouveau_fence(drm)->suspend) {
+ 		if (!nouveau_fence(drm)->suspend(drm)) {
+ 			ret = -ENOMEM;
+-			goto fail_display;
++			goto fail_dma;
+ 		}
+ 	}
+ 
+ 	NV_DEBUG(drm, "suspending object tree...\n");
+ 	ret = nvif_client_suspend(&drm->_client, runtime);
++	nouveau_venus_dma_release(drm);
+ 	if (ret)
+ 		goto fail_client;
+ 
+@@ -1000,6 +1041,9 @@ fail_client:
+ 	if (drm->fence && nouveau_fence(drm)->resume)
+ 		nouveau_fence(drm)->resume(drm);
+ 
++	goto fail_display;
++fail_dma:
++	nouveau_venus_dma_release(drm);
+ fail_display:
+ 	if (dev->mode_config.num_crtc) {
+ 		NV_DEBUG(drm, "resuming display...\n");
+@@ -1038,6 +1082,33 @@ nouveau_do_resume(struct nouveau_drm *drm, bool runtime)
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_PM_SLEEP
++/*
++ * The host owns PCI power and access gating. Only suspend the DRM/NVKM
++ * state here so Venus can verify PCI and DMA before the guest resumes it.
++ */
++int nouveau_venus_pm(struct pci_dev *pdev, bool suspend, bool *started);
++int nouveau_venus_pm(struct pci_dev *pdev, bool suspend, bool *started)
++{
++	struct nouveau_drm *drm = pci_get_drvdata(pdev);
++	int ret;
++
++	if (!drm)
++		return -ENODEV;
++	if (drm->dev->switch_power_state != DRM_SWITCH_POWER_ON)
++		return -EOPNOTSUPP;
++	if (suspend)
++		return nouveau_do_suspend(drm, false, started);
++
++	ret = nouveau_do_resume(drm, false);
++
++	if (ret)
++		return ret;
++	return nouveau_venus_restore_vram(drm);
++}
++EXPORT_SYMBOL_GPL(nouveau_venus_pm);
++#endif
++
+ int
+ nouveau_pmops_suspend(struct device *dev)
+ {
+@@ -1049,7 +1120,7 @@ nouveau_pmops_suspend(struct device *dev)
+ 	    drm->dev->switch_power_state == DRM_SWITCH_POWER_DYNAMIC_OFF)
+ 		return 0;
+ 
+-	ret = nouveau_do_suspend(drm, false);
++	ret = nouveau_do_suspend(drm, false, NULL);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1099,7 +1170,7 @@ nouveau_drm_shutdown(struct pci_dev *pdev)
+ 	    drm->dev->switch_power_state == DRM_SWITCH_POWER_DYNAMIC_OFF)
+ 		return;
+ 
+-	ret = nouveau_do_suspend(drm, false);
++	ret = nouveau_do_suspend(drm, false, NULL);
+ 	if (ret)
+ 		NV_ERROR(drm, "shutdown suspend failed with: %d\n", ret);
+ 
+@@ -1126,7 +1197,7 @@ nouveau_pmops_freeze(struct device *dev)
+ 	    drm->dev->switch_power_state == DRM_SWITCH_POWER_DYNAMIC_OFF)
+ 		return 0;
+ 
+-	return nouveau_do_suspend(drm, false);
++	return nouveau_do_suspend(drm, false, NULL);
+ }
+ 
+ static int
+@@ -1175,7 +1246,7 @@ nouveau_pmops_runtime_suspend(struct device *dev)
+ 	}
+ 
+ 	nouveau_switcheroo_optimus_dsm();
+-	ret = nouveau_do_suspend(drm, true);
++	ret = nouveau_do_suspend(drm, true, NULL);
+ 	pci_save_state(pdev);
+ 	pci_disable_device(pdev);
+ 	pci_ignore_hotplug(pdev);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_drv.h b/drivers/gpu/drm/nouveau/nouveau_drv.h
+index 5fc75dc..15c6ec9 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_drv.h
++++ b/drivers/gpu/drm/nouveau/nouveau_drv.h
+@@ -207,6 +207,12 @@ u_memcpya(uint64_t user, unsigned int nmemb, unsigned int size)
+ #include <nvif/parent.h>
+ 
+ struct nouveau_drm {
++	struct list_head venus_saved_vram;
++	struct nouveau_venus_dma_batch *venus_dma_batch;
++	struct task_struct *venus_evict_task;
++	struct task_struct *venus_restore_task;
++	int venus_backup_error;
++
+ 	struct nvkm_device *nvkm;
+ 	struct nvif_parent parent;
+ 	struct mutex client_mutex;
+diff --git a/drivers/gpu/drm/nouveau/nvkm/core/memory.c b/drivers/gpu/drm/nouveau/nvkm/core/memory.c
+index 548df7b..e5fa193 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/core/memory.c
++++ b/drivers/gpu/drm/nouveau/nvkm/core/memory.c
+@@ -24,7 +24,7 @@
+ #include <core/memory.h>
+ #include <core/mm.h>
+ #include <subdev/fb.h>
+-#include <subdev/instmem.h>
++#include <subdev/instmem/priv.h>
+ 
+ void
+ nvkm_memory_tags_put(struct nvkm_memory *memory, struct nvkm_device *device,
+@@ -160,6 +160,7 @@ nvkm_memory_new(struct nvkm_device *device, enum nvkm_memory_target target,
+ 	if (ret)
+ 		return ret;
+ 
++	container_of(memory, struct nvkm_instobj, memory)->venus_checkpoint_caller = _RET_IP_;
+ 	*pmemory = memory;
+ 	return 0;
+ }
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/fbsr.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/fbsr.c
+index 469e7ee..5490b85 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/fbsr.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/fbsr.c
+@@ -2,6 +2,7 @@
+  *
+  * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+  */
++#include <linux/vmalloc.h>
+ #include <subdev/instmem/priv.h>
+ #include <subdev/bar.h>
+ #include <subdev/gsp.h>
+@@ -79,6 +80,7 @@ r570_fbsr_resume(struct nvkm_gsp *gsp)
+ 	struct nvkm_instmem *imem = device->imem;
+ 	struct nvkm_instobj *iobj;
+ 	struct nvkm_vmm *vmm;
++	u64 restored = 0;
+ 	int ret;
+ 
+ 	/* Restore BAR2 page tables via BAR0 window, and re-enable BAR2. */
+@@ -96,8 +98,15 @@ r570_fbsr_resume(struct nvkm_gsp *gsp)
+ 	list_for_each_entry(iobj, &imem->list, head) {
+ 		if (iobj->suspend)
+ 			nvkm_instobj_load(iobj);
++		if (iobj->venus_dma_saved) {
++			restored += nvkm_memory_size(&iobj->memory);
++			iobj->venus_dma_saved = false;
++		}
+ 	}
+ 
++	if (restored)
++		nvkm_info(&gsp->subdev, "Venus DMA checkpoint: restored staged %llu bytes\n", restored);
++
+ 	vmm = nvkm_bar_bar1_vmm(device);
+ 	vmm->func->flush(vmm, 0);
+ 
+@@ -135,7 +144,8 @@ r570_fbsr_init(struct nvkm_gsp *gsp, struct sg_table *sgt, u64 size)
+ 	ctrl->hClient = gsp->internal.client.object.handle;
+ 	ctrl->hSysMem = memlist.handle;
+ 	ctrl->sysmemAddrOfSuspendResumeData = gsp->sr.meta.addr;
+-	ctrl->bEnteringGcoffState = 1;
++	/* The host owns PCI power. Use the system-suspend FBSR mode. */
++	ctrl->bEnteringGcoffState = 0;
+ 
+ 	ret = nvkm_gsp_rm_ctrl_wr(&gsp->internal.device.subdevice, ctrl);
+ 	if (ret)
+@@ -152,11 +162,16 @@ r570_fbsr_suspend(struct nvkm_gsp *gsp)
+ 	struct nvkm_device *device = subdev->device;
+ 	struct nvkm_instmem *imem = device->imem;
+ 	struct nvkm_instobj *iobj;
++	u64 matched_bytes = 0, cpu_bytes = 0, dma_bytes = 0, started, bootstrap_started;
++	unsigned int matched = 0, mismatched = 0, tracked = 0, untracked = 0, dma_count = 0;
+ 	u64 size, compbit_store_size;
+ 	int ret;
+ 
+ 	/* Stop channel scheduling. */
+-	r570_fbsr_suspend_channels(gsp, true);
++	nvkm_info(subdev, "Venus GSP: stopping channel scheduling\n");
++	ret = r570_fbsr_suspend_channels(gsp, true);
++	if (ret)
++		return ret;
+ 
+ 	/* Temporarily disable raw mode to prevent FBSR restore operations from corrupting
+ 	 * compressed surfaces. Required for ampere and ada.
+@@ -175,21 +190,73 @@ r570_fbsr_suspend(struct nvkm_gsp *gsp)
+ 	nvkm_debug(&gsp->subdev, "fbsr: Compbit backing store size: 0x%llx bytes\n",
+ 		   compbit_store_size);
+ 
++	nvkm_info(subdev, "Venus GSP: saving BAR2 allocations\n");
++	started = ktime_get_ns();
+ 	/* Save BAR2 allocations to system memory. */
+ 	list_for_each_entry(iobj, &imem->list, head) {
+ 		if (iobj->preserve) {
++			/* Mapping and unmapping the copy window can write some of its own
++			 * source page tables. Always take their final image through BAR2.
++			 */
++			if (iobj->venus_dma_snapshot && !READ_ONCE(iobj->venus_pt_changed)) {
++				iobj->suspend = iobj->venus_dma_snapshot;
++				iobj->venus_dma_snapshot = NULL;
++				iobj->venus_dma_saved = true;
++				dma_count++;
++				dma_bytes += nvkm_memory_size(&iobj->memory);
++				continue;
++			}
++			cpu_bytes += nvkm_memory_size(&iobj->memory);
+ 			ret = nvkm_instobj_save(iobj);
+ 			if (ret)
+ 				return ret;
++			if (iobj->venus_dma_snapshot) {
++				u64 size = nvkm_memory_size(&iobj->memory);
++
++				if (memcmp(iobj->suspend, iobj->venus_dma_snapshot, size)) {
++					unsigned int first = 0, differences = 0, word;
++
++					for (word = 0; word < size / sizeof(u32); word++) {
++						if (iobj->suspend[word] == iobj->venus_dma_snapshot[word])
++							continue;
++						if (!differences)
++							first = word;
++						differences++;
++					}
++					mismatched++;
++					if (READ_ONCE(iobj->venus_pt_changed))
++						tracked++;
++					else
++						untracked++;
++					nvkm_error(subdev, "Venus DMA checkpoint: validation mismatch at %llx (%llu bytes), first difference offset %x, %u words changed, owner %pS\n",
++						   nvkm_memory_addr(&iobj->memory), size, first * 4,
++						   differences, (void *)iobj->venus_checkpoint_caller);
++				} else {
++					kvfree(iobj->suspend);
++					iobj->suspend = iobj->venus_dma_snapshot;
++					iobj->venus_dma_snapshot = NULL;
++					iobj->venus_dma_saved = true;
++					matched++;
++					matched_bytes += size;
++				}
++			}
+ 		}
+ 	}
+ 
++	bootstrap_started = ktime_get_ns();
++	nvkm_info(subdev, "Venus DMA checkpoint: skipped CPU reads for %llu bytes in %u stable page tables\n",
++		  dma_bytes, dma_count);
++	nvkm_info(subdev, "Venus DMA checkpoint: matched and selected %llu of %llu bytes (%u objects, %u mismatches, %u tracked, %u untracked); CPU list save %llu us\n",
++		  matched_bytes, cpu_bytes, matched, mismatched, tracked, untracked,
++		  div_u64(bootstrap_started - started, 1000));
+ 	list_for_each_entry(iobj, &imem->boot, head) {
+ 		ret = nvkm_instobj_save(iobj);
+ 		if (ret)
+ 			return ret;
+ 	}
+ 
++	nvkm_info(subdev, "Venus GSP: BAR2 snapshot complete; bootstrap %llu us\n",
++		  div_u64(ktime_get_ns() - bootstrap_started, 1000));
+ 	/* Disable BAR2 access. */
+ 	device->bar->bar2 = false;
+ 
+@@ -201,12 +268,16 @@ r570_fbsr_suspend(struct nvkm_gsp *gsp)
+ 
+ 	nvkm_debug(subdev, "fbsr: size: 0x%llx bytes\n", size);
+ 
++	nvkm_info(subdev, "Venus GSP: mapping %llu bytes for framebuffer save\n", size);
+ 	ret = nvkm_gsp_sg(device, size, &gsp->sr.fbsr);
+ 	if (ret)
+ 		return ret;
+ 
++	nvkm_info(subdev, "Venus GSP: initializing FBSR with %llu bytes, GCOff=0\n",
++		  size);
+ 	/* Initialise FBSR on RM. */
+ 	ret = r570_fbsr_init(gsp, &gsp->sr.fbsr, size);
++	nvkm_info(subdev, "Venus GSP: FBSR initialization returned %d\n", ret);
+ 	if (ret) {
+ 		nvkm_gsp_sg_free(device, &gsp->sr.fbsr);
+ 		return ret;
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/instmem/base.c b/drivers/gpu/drm/nouveau/nvkm/subdev/instmem/base.c
+index 6b9ed61..ee8015b 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/instmem/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/instmem/base.c
+@@ -33,15 +33,11 @@ nvkm_instobj_load(struct nvkm_instobj *iobj)
+ {
+ 	struct nvkm_memory *memory = &iobj->memory;
+ 	const u64 size = nvkm_memory_size(memory);
+-	void __iomem *map;
+-	int i;
+-
+-	if (!(map = nvkm_kmap(memory))) {
+-		for (i = 0; i < size; i += 4)
+-			nvkm_wo32(memory, i, iobj->suspend[i / 4]);
+-	} else {
+-		memcpy_toio(map, iobj->suspend, size);
+-	}
++	u64 offset;
++
++	nvkm_kmap(memory);
++	for (offset = 0; offset < size; offset += sizeof(u32))
++		nvkm_wo32(memory, offset, iobj->suspend[offset / sizeof(u32)]);
+ 	nvkm_done(memory);
+ 
+ 	kvfree(iobj->suspend);
+@@ -53,19 +49,16 @@ nvkm_instobj_save(struct nvkm_instobj *iobj)
+ {
+ 	struct nvkm_memory *memory = &iobj->memory;
+ 	const u64 size = nvkm_memory_size(memory);
+-	void __iomem *map;
+-	int i;
++	u64 offset;
+ 
+ 	iobj->suspend = kvmalloc(size, GFP_KERNEL);
+ 	if (!iobj->suspend)
+ 		return -ENOMEM;
+ 
+-	if (!(map = nvkm_kmap(memory))) {
+-		for (i = 0; i < size; i += 4)
+-			iobj->suspend[i / 4] = nvkm_ro32(memory, i);
+-	} else {
+-		memcpy_fromio(iobj->suspend, map, size);
+-	}
++	/* Match the ordinary BAR2 transaction width on all architectures. */
++	nvkm_kmap(memory);
++	for (offset = 0; offset < size; offset += sizeof(u32))
++		iobj->suspend[offset / sizeof(u32)] = nvkm_ro32(memory, offset);
+ 	nvkm_done(memory);
+ 	return 0;
+ }
+@@ -104,6 +97,7 @@ nvkm_instobj_wrap(struct nvkm_device *device,
+ 		return ret;
+ 
+ 	container_of(*pmemory, struct nvkm_instobj, memory)->preserve = true;
++	container_of(*pmemory, struct nvkm_instobj, memory)->venus_checkpoint_caller = _RET_IP_;
+ 	return 0;
+ }
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/instmem/nv50.c b/drivers/gpu/drm/nouveau/nvkm/subdev/instmem/nv50.c
+index 22b0fde..b905248 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/instmem/nv50.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/instmem/nv50.c
+@@ -57,6 +57,14 @@ struct nv50_instobj {
+ 	struct list_head lru;
+ };
+ 
++static inline void
++nv50_instobj_venus_checkpoint_write(struct nv50_instobj *iobj)
++{
++	if (unlikely(READ_ONCE(iobj->imem->base.venus_track_pt_writes)) &&
++	    READ_ONCE(iobj->base.venus_page_table))
++		WRITE_ONCE(iobj->base.venus_pt_changed, true);
++}
++
+ static void
+ nv50_instobj_wr32_slow(struct nvkm_memory *memory, u64 offset, u32 data)
+ {
+@@ -67,6 +75,7 @@ nv50_instobj_wr32_slow(struct nvkm_memory *memory, u64 offset, u32 data)
+ 	u64 addr = (nvkm_memory_addr(iobj->ram) + offset) & 0x000000fffffULL;
+ 	unsigned long flags;
+ 
++	nv50_instobj_venus_checkpoint_write(iobj);
+ 	spin_lock_irqsave(&imem->base.lock, flags);
+ 	if (unlikely(imem->addr != base)) {
+ 		imem->base.func->set_bar0_window_addr(device, base);
+@@ -106,7 +115,10 @@ nv50_instobj_slow = {
+ static void
+ nv50_instobj_wr32(struct nvkm_memory *memory, u64 offset, u32 data)
+ {
+-	iowrite32_native(data, nv50_instobj(memory)->map + offset);
++	struct nv50_instobj *iobj = nv50_instobj(memory);
++
++	nv50_instobj_venus_checkpoint_write(iobj);
++	iowrite32_native(data, iobj->map + offset);
+ }
+ 
+ static u32
+@@ -115,10 +127,21 @@ nv50_instobj_rd32(struct nvkm_memory *memory, u64 offset)
+ 	return ioread32_native(nv50_instobj(memory)->map + offset);
+ }
+ 
++#ifdef CONFIG_ARM64
++static void
++nv50_instobj_wr64_relaxed(struct nvkm_memory *memory, u64 offset, u64 data)
++{
++	writeq_relaxed(data, nv50_instobj(memory)->map + offset);
++}
++#endif
++
+ static const struct nvkm_memory_ptrs
+ nv50_instobj_fast = {
+ 	.rd32 = nv50_instobj_rd32,
+ 	.wr32 = nv50_instobj_wr32,
++#ifdef CONFIG_ARM64
++	.wr64_relaxed = nv50_instobj_wr64_relaxed,
++#endif
+ };
+ 
+ static void
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/instmem/priv.h b/drivers/gpu/drm/nouveau/nvkm/subdev/instmem/priv.h
+index b423f01..f4d6745 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/instmem/priv.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/instmem/priv.h
+@@ -45,6 +45,11 @@ struct nvkm_instobj {
+ 	struct list_head head;
+ 	bool preserve;
+ 	u32 *suspend;
++	u32 *venus_dma_snapshot;
++	unsigned long venus_checkpoint_caller;
++	bool venus_dma_saved;
++	bool venus_page_table;
++	bool venus_pt_changed;
+ };
+ 
+ void nvkm_instobj_ctor(const struct nvkm_memory_func *func,
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/base.c b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/base.c
+index df86214..fdeb128 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/base.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/base.c
+@@ -26,6 +26,7 @@
+ 
+ #include <subdev/bar.h>
+ #include <subdev/fb.h>
++#include <subdev/instmem/priv.h>
+ 
+ #include <nvif/if500d.h>
+ #include <nvif/if900d.h>
+@@ -211,6 +212,7 @@ nvkm_mmu_ptc_get(struct nvkm_mmu *mmu, u32 size, u32 align, bool zero)
+ 		return NULL;
+ 	}
+ 
++	container_of(pt->memory, struct nvkm_instobj, memory)->venus_page_table = true;
+ 	pt->base = 0;
+ 	pt->addr = nvkm_memory_addr(pt->memory);
+ 	return pt;
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgp100.c b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgp100.c
+index ed15a44..bc1fdd6 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgp100.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/mmu/vmmgp100.c
+@@ -20,6 +20,7 @@
+  * OTHER DEALINGS IN THE SOFTWARE.
+  */
+ #include "vmm.h"
++#include <linux/moduleparam.h>
+ 
+ #include <subdev/fb.h>
+ #include <subdev/timer.h>
+@@ -128,6 +129,41 @@ gp100_vmm_pte_comptagline_incr(u32 page_size)
+ 	return gp100_vmm_comptag_nr(page_size) << 36; /* NV_MMU_VER2_PTE_COMPTAGLINE */
+ }
+ 
++static DEFINE_MUTEX(venus_pte_window);
++static struct task_struct *venus_pte_task;
++
++void gp100_vmm_venus_checkpoint_begin(void);
++void gp100_vmm_venus_checkpoint_end(void);
++
++void gp100_vmm_venus_checkpoint_begin(void)
++{
++	mutex_lock(&venus_pte_window);
++	WRITE_ONCE(venus_pte_task, current);
++}
++
++void gp100_vmm_venus_checkpoint_end(void)
++{
++	WRITE_ONCE(venus_pte_task, NULL);
++	mutex_unlock(&venus_pte_window);
++}
++
++static bool venus_batch_pte;
++module_param_named(venus_batch_pte, venus_batch_pte, bool, 0644);
++MODULE_PARM_DESC(venus_batch_pte, "Use relaxed 64-bit stores on directly mapped 4 KiB leaf tables");
++
++static inline bool
++gp100_vmm_batch_pte(const struct nvkm_mmu_pt *pt,
++                   const struct nvkm_vmm_map *map)
++{
++	/* Only the direct ARM64 instmem aperture supplies this accessor.
++	 * Its release callback orders writes and flushes the BAR before
++	 * the caller invalidates the GPU translations.
++	 */
++	return (READ_ONCE(venus_batch_pte) || current == READ_ONCE(venus_pte_task)) &&
++	       map->page->shift == 12 &&
++	       pt->memory->ptrs->wr64_relaxed;
++}
++
+ static inline void
+ gp100_vmm_pgt_pte(struct nvkm_vmm *vmm, struct nvkm_mmu_pt *pt,
+ 		  u32 ptei, u32 ptes, struct nvkm_vmm_map *map, u64 addr)
+@@ -137,6 +173,16 @@ gp100_vmm_pgt_pte(struct nvkm_vmm *vmm, struct nvkm_mmu_pt *pt,
+ 	if (map->ctag)
+ 		data |= gp100_vmm_pte_comptagline_base(addr);
+ 
++	if (gp100_vmm_batch_pte(pt, map)) {
++		while (ptes--) {
++			pt->memory->ptrs->wr64_relaxed(pt->memory,
++						      pt->base + ptei++ * 8,
++						      data);
++			data += map->next;
++		}
++		return;
++	}
++
+ 	while (ptes--) {
+ 		VMM_WO064(pt, vmm, ptei++ * 8, data);
+ 		data += map->next;
+@@ -157,9 +203,18 @@ gp100_vmm_pgt_dma(struct nvkm_vmm *vmm, struct nvkm_mmu_pt *pt,
+ 	if (map->page->shift == PAGE_SHIFT) {
+ 		VMM_SPAM(vmm, "DMAA %08x %08x PTE(s)", ptei, ptes);
+ 		nvkm_kmap(pt->memory);
+-		while (ptes--) {
+-			const u64 data = (*map->dma++ >> 4) | map->type;
+-			VMM_WO064(pt, vmm, ptei++ * 8, data);
++		if (gp100_vmm_batch_pte(pt, map)) {
++			while (ptes--) {
++				const u64 data = (*map->dma++ >> 4) | map->type;
++				pt->memory->ptrs->wr64_relaxed(pt->memory,
++							      pt->base + ptei++ * 8,
++							      data);
++			}
++		} else {
++			while (ptes--) {
++				const u64 data = (*map->dma++ >> 4) | map->type;
++				VMM_WO064(pt, vmm, ptei++ * 8, data);
++			}
+ 		}
+ 		nvkm_done(pt->memory);
+ 		return;
+diff --git a/drivers/gpu/drm/ttm/ttm_tt.c b/drivers/gpu/drm/ttm/ttm_tt.c
+index b645a18..d6064c7 100644
+--- a/drivers/gpu/drm/ttm/ttm_tt.c
++++ b/drivers/gpu/drm/ttm/ttm_tt.c
+@@ -365,7 +365,7 @@ out_err:
+ 
+ 	return ret;
+ }
+-EXPORT_SYMBOL_FOR_TESTS_ONLY(ttm_tt_swapout);
++EXPORT_SYMBOL_GPL(ttm_tt_swapout);
+ 
+ int ttm_tt_populate(struct ttm_device *bdev,
+ 		    struct ttm_tt *ttm, struct ttm_operation_ctx *ctx)

@@ -13,6 +13,7 @@ final class VenusMicroVM: ObservableObject {
         let busy: Bool
         let supported: Bool
         let needsNVIDIADownload: Bool
+        let offersProprietaryNVIDIA: Bool
 
         var label: String {
             let company = switch vendor {
@@ -70,12 +71,13 @@ final class VenusMicroVM: ObservableObject {
                 let fields = line.split(separator: "\t")
                 guard fields.count == 5, let vendor = UInt32(fields[1], radix: 16) else { return nil }
                 return GPU(id: String(fields[0]), vendor: vendor, device: String(fields[2]), busy: fields[3] == "busy",
-                           supported: fields[4] != "unsupported", needsNVIDIADownload: fields[4] == "download")
+                           supported: fields[4] != "unsupported", needsNVIDIADownload: fields[4] == "download",
+                           offersProprietaryNVIDIA: fields[4] == "choice")
             }.sorted { $0.id < $1.id } ?? []
         }
     }
 
-    func start(nvidiaReady: Bool) {
+    func start(nvidiaReady: Bool, useProprietaryNVIDIA: Bool) {
         guard driverActive, sessions.isEmpty, !disconnecting else { return }
         let available = gpus.filter { !$0.busy && $0.supported && (!$0.needsNVIDIADownload || nvidiaReady) }
         guard !available.isEmpty else {
@@ -85,18 +87,19 @@ final class VenusMicroVM: ObservableObject {
             return
         }
         for (slot, gpu) in available.prefix(4).enumerated() {
-            launch(gpu, slot: slot)
+            launch(gpu, slot: slot, proprietaryNVIDIA: gpu.offersProprietaryNVIDIA && nvidiaReady && useProprietaryNVIDIA)
         }
         running = !sessions.isEmpty
         if running { status = "Starting Venus on \(sessions.count) external GPU(s)…" }
     }
 
-    private func launch(_ gpu: GPU, slot: Int) {
+    private func launch(_ gpu: GPU, slot: Int, proprietaryNVIDIA: Bool) {
         let session = Session()
         let process = session.process
         let reader = session.output.fileHandleForReading
         process.executableURL = helper
-        process.arguments = ["--gpu", gpu.id, "--slot", String(slot)]
+        process.arguments = ["--gpu", gpu.id, "--slot", String(slot)] +
+            (proprietaryNVIDIA ? ["--proprietary-nvidia"] : [])
         process.standardOutput = session.output
         process.standardError = session.output
         reader.readabilityHandler = { [weak self] handle in

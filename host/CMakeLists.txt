@@ -17,7 +17,8 @@ set(VENUS_QEMU_DEPS_PREFIX "" CACHE PATH "Prefix containing the source-built QEM
 set(VENUS_QEMU_ARCHIVE "" CACHE FILEPATH "Optional local QEMU 11.1.4 release archive")
 set(VENUS_DTC_ARCHIVE "" CACHE FILEPATH "Optional local archive of the pinned DTC commit")
 set(VENUS_EDK2_FIRMWARE_DIR "" CACHE PATH "Optional directory containing the ARM UEFI images and license notices")
-set(VENUS_BASE_DTB "" CACHE FILEPATH "Optional base.dtb generated with the Venus VM memory topology")
+set(VENUS_BASE_DTB "" CACHE FILEPATH "Optional device tree generated with the 3 GiB Venus VM memory topology")
+set(VENUS_NOUVEAU_BASE_DTB "" CACHE FILEPATH "Optional device tree generated with the 8 GiB Nouveau VM memory topology")
 set(VENUS_APP_SIGN_IDENTITY "-" CACHE STRING "macOS app and DriverKit signing identity")
 set(VENUS_INSTALLER_SIGN_IDENTITY "" CACHE STRING "Optional macOS installer signing identity")
 set(VENUS_APP_PROVISIONING_PROFILE "" CACHE FILEPATH "Optional app provisioning profile")
@@ -189,7 +190,8 @@ add_custom_target(venus-package
         --framework "${VENUS_FRAMEWORK_DIR}" --loader-dir "${venus_vulkan_loader_dir}"
         --loader-source "${venus_vulkan_loader_source}" --device-probe "${venus_vulkan_probe}"
         "--native-icds=${VENUS_NATIVE_ICDS_DIR}" "--guest=${VENUS_GUEST_ARTIFACTS_DIR}"
-        "--base-dtb=${VENUS_BASE_DTB}" "--edk2-firmware=${VENUS_EDK2_FIRMWARE_DIR}" "--identity=${VENUS_APP_SIGN_IDENTITY}"
+        "--base-dtb=${VENUS_BASE_DTB}" "--nouveau-base-dtb=${VENUS_NOUVEAU_BASE_DTB}"
+        "--edk2-firmware=${VENUS_EDK2_FIRMWARE_DIR}" "--identity=${VENUS_APP_SIGN_IDENTITY}"
         "--installer-identity=${VENUS_INSTALLER_SIGN_IDENTITY}"
         ${qemu_package_args}
     DEPENDS venus-app venus-driver venus-vgpud venus-qemu venus-framework venus-vulkan-loader venus-vulkan-devices

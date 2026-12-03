@@ -1,0 +1,109 @@
+--- a/src/nouveau/vulkan/nvk_queue.c
++++ b/src/nouveau/vulkan/nvk_queue.c
+@@ -10,6 +10,10 @@
+ #include "nvk_image.h"
+ #include "nvk_physical_device.h"
+ #include "nv_push.h"
++
++#include "cl906f.h"
++#include "clc997.h"
++#include "nv_push_clc86f.h"
+ 
+ #include "nv_push_cl9039.h"
+ #include "nv_push_cl9097.h"
+@@ -205,6 +209,47 @@
+    return VK_SUCCESS;
+ }
+ 
++/* Make host writes through the shared Venus DMA-BUF visible before the
++ * application pushes, using the same kernel submission. */
++static VkResult
++nvk_queue_init_venus_cache_acquire(struct nvk_queue *queue)
++{
++   struct nvk_device *dev = nvk_queue_device(queue);
++   const struct nvk_physical_device *pdev = nvk_device_physical(dev);
++   const char *profile = getenv("VENUS_GPU_PROFILE");
++   if (!profile || strcmp(profile, "nouveau") || !queue->exec_ctx ||
++       pdev->info.cls_eng3d != ADA_A)
++      return VK_SUCCESS;
++
++   const uint32_t max_dw = 4;
++   VkResult result = nvkmd_dev_alloc_mapped_mem(
++      dev->nvkmd, &dev->vk.base, max_dw * sizeof(uint32_t), 0,
++      NVKMD_MEM_GART, NVKMD_MEM_MAP_WR, &queue->venus_cache_acquire);
++   if (result != VK_SUCCESS)
++      return result;
++
++   struct nv_push push;
++   nv_push_init(&push, queue->venus_cache_acquire->map, max_dw,
++                nvk_queue_subchannels_from_engines(queue->engines));
++   struct nv_push *p = &push;
++   const uint32_t subc = queue->engines & NVKMD_ENGINE_3D
++                         ? SUBC_NV9097 : SUBC_NV90B5;
++
++   /* Complete the host-to-device memory dependency of queue submission
++    * before the application pushes can read the cached Venus DMA-BUF pool. */
++   __push_immd(p, subc, NV906F_SET_REFERENCE, 0);
++   __push_mthd(p, subc, NVC86F_MEM_OP_D);
++   P_NVC86F_MEM_OP_D(p, {.operation = OPERATION_L2_SYSMEM_INVALIDATE});
++
++   queue->venus_cache_acquire_exec = (struct nvkmd_ctx_exec) {
++      .addr = queue->venus_cache_acquire->va->addr,
++      .size_B = nv_push_dw_count(p) * sizeof(uint32_t),
++   };
++   nvkmd_mem_sync_map_to_gpu(queue->venus_cache_acquire, 0,
++                           queue->venus_cache_acquire_exec.size_B);
++   return VK_SUCCESS;
++}
++
+ static VkResult
+ nvk_queue_submit_exec(struct nvk_queue *queue,
+                       struct vk_queue_submit *submit)
+@@ -248,10 +293,14 @@
+       struct nvk_cmd_buffer *cmd =
+          container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
+ 
++      const bool acquire_host_writes = i == 0 && queue->venus_cache_acquire;
+       const uint32_t max_execs =
+-         util_dynarray_num_elements(&cmd->pushes, struct nvk_cmd_push);
++         util_dynarray_num_elements(&cmd->pushes, struct nvk_cmd_push) +
++         acquire_host_writes;
+       STACK_ARRAY(struct nvkmd_ctx_exec, execs, max_execs);
+       uint32_t exec_count = 0;
++      if (acquire_host_writes)
++         execs[exec_count++] = queue->venus_cache_acquire_exec;
+ 
+       util_dynarray_foreach(&cmd->pushes, struct nvk_cmd_push, push) {
+          if (push->range == 0)
+@@ -445,6 +494,10 @@
+       goto fail_bind_ctx;
+ 
+    result = nvk_queue_init_context_state(queue);
++   if (result != VK_SUCCESS)
++      goto fail_push_stream;
++
++   result = nvk_queue_init_venus_cache_acquire(queue);
+    if (result != VK_SUCCESS)
+       goto fail_push_stream;
+ 
+@@ -487,6 +540,8 @@
+       nvkmd_ctx_destroy(queue->bind_ctx);
+    if (queue->exec_ctx != NULL)
+       nvkmd_ctx_destroy(queue->exec_ctx);
++   if (queue->venus_cache_acquire)
++      nvkmd_mem_unref(queue->venus_cache_acquire);
+    vk_queue_finish(&queue->vk);
+    vk_free(&dev->vk.alloc, queue);
+ }
+--- a/src/nouveau/vulkan/nvk_queue.h
++++ b/src/nouveau/vulkan/nvk_queue.h
+@@ -48,6 +48,9 @@
+    struct nvk_mem_stream push_stream;
+ 
+    struct nvk_queue_state state;
++
++   struct nvkmd_mem *venus_cache_acquire;
++   struct nvkmd_ctx_exec venus_cache_acquire_exec;
+ 
+    /* CB0 for all draw commands on this queue */
+    struct nvkmd_mem *draw_cb0;

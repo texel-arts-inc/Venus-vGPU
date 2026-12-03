@@ -187,12 +187,14 @@ static unsigned guest_profiles(void)
     return profiles;
 }
 
-static enum GPUProfile choose_profile(unsigned profiles, uint32_t vendor)
+static enum GPUProfile choose_profile(unsigned profiles, uint32_t vendor, bool proprietary_nvidia)
 {
     switch (vendor) {
     case 0x1002: return profiles & GPU_AMD;
     case 0x8086: return profiles & GPU_INTEL;
-    case 0x10de: return (profiles & GPU_NVIDIA) ? GPU_NVIDIA : profiles & GPU_NOUVEAU;
+    case 0x10de:
+        if (proprietary_nvidia) return profiles & GPU_NVIDIA;
+        return (profiles & GPU_NOUVEAU) ? GPU_NOUVEAU : profiles & GPU_NVIDIA;
     default: return 0;
     }
 }
@@ -226,10 +228,11 @@ static bool list_gpus(const unsigned *requested, struct GPU *selected)
                 gpu.device = pci_id(pci, CFSTR("device-id"));
                 gpu.busy = has_user_client(service);
                 if (!selected) {
-                    enum GPUProfile profile = choose_profile(profiles, gpu.vendor);
+                    enum GPUProfile profile = choose_profile(profiles, gpu.vendor, false);
                     printf("%02x:%02x.%x\t%04x\t%04x\t%s\t%s\n", gpu.bdf[0], gpu.bdf[1], gpu.bdf[2],
                            gpu.vendor, gpu.device, gpu.busy ? "busy" : "idle",
-                           !profile ? "unsupported" : external_nvidia(profile) ? "download" : "ready");
+                           !profile ? "unsupported" : external_nvidia(profile) ? "download" :
+                           profile == GPU_NOUVEAU && external_nvidia(profiles & GPU_NVIDIA) ? "choice" : "ready");
                 } else if (!memcmp(requested, gpu.bdf, sizeof(gpu.bdf))) {
                     if (IORegistryEntryGetPath(pci, kIOServicePlane, gpu.registry_path) ==
                         KERN_SUCCESS && gpu.registry_path[0]) {
@@ -459,7 +462,8 @@ static void clean_runtime(struct Runtime *rt)
 static bool boot(struct Runtime *rt, const struct GPU *selected, enum GPUProfile profile)
 {
     const unsigned *bdf = selected->bdf;
-    const bool needs_scratch = profile == GPU_NVIDIA || profile == GPU_NOUVEAU;
+    const bool needs_swap = profile == GPU_NOUVEAU;
+    const bool needs_scratch = profile == GPU_NVIDIA || needs_swap;
     char helper[PATH_MAX], helpers[PATH_MAX], qemu_path[PATH_MAX];
     char image_tool[PATH_MAX], doorbell_server[PATH_MAX], qemu_data[PATH_MAX];
     char kernel[PATH_MAX], initrd[PATH_MAX], base[PATH_MAX], template[PATH_MAX];
@@ -485,8 +489,8 @@ static bool boot(struct Runtime *rt, const struct GPU *selected, enum GPUProfile
     }
     if (!PATH_TO(kernel, RESOURCES, "Image") ||
         !PATH_TO(initrd, RESOURCES, "guest.initrd") ||
-        !PATH_TO(base, RESOURCES, "base.dtb") ||
-        !PATH_TO(template, RESOURCES, "vram.qcow2") ||
+        !PATH_TO(base, RESOURCES, needs_swap ? "base-nouveau.dtb" : "base.dtb") ||
+        !PATH_TO(template, RESOURCES, needs_swap ? "nouveau-swap.qcow2" : "vram.qcow2") ||
         !PATH_TO(root, RESOURCES, "venus-root.qcow2") ||
         !PATH_TO(pool, rt->dir, "pool.ram") ||
         !PATH_TO(dtb, rt->dir, "pool.dtb") ||
@@ -565,8 +569,10 @@ static bool boot(struct Runtime *rt, const struct GPU *selected, enum GPUProfile
              bdf[0], bdf[1], bdf[2]);
     char *base_args[] = {
         qemu_path, "-L", qemu_data, "-nodefaults",
-        "-machine", "virt,accel=hvf", "-cpu", "host", "-smp", "2", "-m", "3072",
-        "-object", "memory-backend-ram,id=ram0,size=1536M", "-object", memory,
+        "-machine", "virt,accel=hvf", "-cpu", "host", "-smp", "2", "-m", needs_swap ? "8192" : "3072",
+        "-object", needs_swap ? "memory-backend-ram,id=ram0,size=6656M" :
+                               "memory-backend-ram,id=ram0,size=1536M",
+        "-object", memory,
         "-numa", "node,nodeid=0,cpus=0-1,memdev=ram0", "-numa", "node,nodeid=1,memdev=pool",
         "-display", "none", "-monitor", "none", "-chardev", serial, "-serial", "chardev:console",
         "-kernel", kernel, "-initrd", initrd, "-dtb", dtb,
@@ -578,7 +584,9 @@ static bool boot(struct Runtime *rt, const struct GPU *selected, enum GPUProfile
         "-chardev", ivshmem, "-device", "ivshmem-doorbell,chardev=ivshmem,vectors=1,ioeventfd=off,addr=0x5",
         "-device", gpu, "-device", dma,
     };
-    char *scratch_args[] = { "-drive", drive, "-device", "virtio-blk-pci,drive=vram,addr=0x8" };
+    char *scratch_args[] = { "-drive", drive, "-device",
+        needs_swap ? "virtio-blk-pci,drive=vram,addr=0xc,serial=venus-nvk-swap" :
+                     "virtio-blk-pci,drive=vram,addr=0x8" };
     char *root_args[] = { "-drive", root_drive, "-device", "virtio-blk-pci,drive=venusroot,addr=0xa" };
     char *nvidia_args[] = { "-drive", nvidia_drive, "-device", "virtio-blk-pci,drive=nvidiaarchive,addr=0xb" };
     char *qemu[(sizeof(base_args) + sizeof(scratch_args) + sizeof(root_args) + sizeof(nvidia_args)) / sizeof(char *) + 1];
@@ -605,7 +613,8 @@ int main(int argc, char **argv)
         return list_gpus(NULL, NULL) ? 0 : 1;
     }
     bool probe = argc == 3 && !strcmp(argv[1], "--probe");
-    bool launch = argc == 5 && !strcmp(argv[1], "--gpu") && !strcmp(argv[3], "--slot");
+    bool proprietary_nvidia = argc == 6 && !strcmp(argv[5], "--proprietary-nvidia");
+    bool launch = (argc == 5 || proprietary_nvidia) && !strcmp(argv[1], "--gpu") && !strcmp(argv[3], "--slot");
     unsigned address[3];
     if ((!probe && !launch) || !parse_bdf(argv[2], address) ||
         (launch && (strlen(argv[4]) != 1 || argv[4][0] < '0' || argv[4][0] >= '0' + GPU_SLOTS))) {
@@ -621,7 +630,7 @@ int main(int argc, char **argv)
         return 0;
     }
     unsigned slot = (unsigned)(argv[4][0] - '0');
-    const enum GPUProfile profile = choose_profile(guest_profiles(), gpu.vendor);
+    const enum GPUProfile profile = choose_profile(guest_profiles(), gpu.vendor, proprietary_nvidia);
     if (!profile) {
         fputs("The installed Venus guest has no driver for this GPU vendor.\n", stderr);
         return 1;

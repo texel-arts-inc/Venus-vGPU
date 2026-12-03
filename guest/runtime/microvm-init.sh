@@ -61,7 +61,7 @@ setfiles /etc/venus-device-contexts "$HOME"
 # Linux uses the key compiled into the matching kernel Image.
 test "$(cat /sys/module/module/parameters/sig_enforce)" = Y
 
-if [[ $gpu != amd && $gpu != intel ]]; then
+if [[ $gpu != amd && $gpu != intel && $gpu != nouveau ]]; then
     for ((attempt = 0; attempt < 100; attempt++)); do
         [[ -b /dev/vda ]] && break
         sleep 0.1
@@ -69,6 +69,22 @@ if [[ $gpu != amd && $gpu != intel ]]; then
     mount -t ext4 -o nosuid,nodev,noexec /dev/vda "$vram"
     vram_mounted=1
     echo "Venus microVM mounted VRAM scratch"
+fi
+
+if [[ $gpu == nouveau ]]; then
+    for disk in /sys/class/block/vd*; do
+        [[ -r $disk/serial ]] || continue
+        serial=$(cat "$disk/serial" 2>/dev/null) || continue
+        [[ $serial == venus-nvk-swap ]] || continue
+        IFS=: read -r major minor < "$disk/dev"
+        mknod -m 0600 /dev/venus-nvk-swap b "$major" "$minor"
+        setfiles /etc/venus-device-contexts /dev/venus-nvk-swap
+        break
+    done
+    if [[ ! -b /dev/venus-nvk-swap ]]; then
+        echo 'Nouveau checkpoint swap device unavailable.'
+        exit 1
+    fi
 fi
 
 if [[ $gpu == none ]]; then
@@ -175,7 +191,7 @@ if [[ $gpu == nvidia ]] && ! : <>/dev/nvidia0; then
     startup_failed
 fi
 
-VENUS_RENDERER_PM=1 RENDER_SERVER_EXEC_PATH=/usr/libexec/virgl_render_server \
+VENUS_GPU_PROFILE="$gpu" VENUS_RENDERER_PM=1 RENDER_SERVER_EXEC_PATH=/usr/libexec/virgl_render_server \
 setpriv --reuid 1000 --regid 1000 --clear-groups \
     /usr/lib/venus/rv-renderer /dev/venus-ivshmem &
 renderer=$!

@@ -1,0 +1,125 @@
+--- a/src/nouveau/vulkan/nvk_device.c
++++ b/src/nouveau/vulkan/nvk_device.c
+@@ -273,7 +273,8 @@
+       if (result != VK_SUCCESS)
+          goto fail_upload;
+ 
+-      memset(dev->zero_page->map, 0, 0x1000);
++      nvkmd_memset_mapped(dev->zero_page->flags, dev->zero_page->map, 0,
++                         0x1000);
+       nvkmd_mem_sync_map_to_gpu(dev->zero_page, 0, 0x1000);
+       nvkmd_mem_unmap(dev->zero_page, 0);
+ 
+--- a/src/nouveau/vulkan/nvk_descriptor_table.c
++++ b/src/nouveau/vulkan/nvk_descriptor_table.c
+@@ -128,7 +128,7 @@
+ {
+    void *map = nvk_descriptor_table_map_locked(table, index);
+ 
+-   memset(map, 0, table->desc_size);
++   nvkmd_memset_mapped(table->arena.mem_flags, map, 0, table->desc_size);
+    nvk_mem_arena_set_map_dirty(&table->arena);
+ }
+ 
+--- a/src/nouveau/vulkan/nvk_device_memory.c
++++ b/src/nouveau/vulkan/nvk_device_memory.c
+@@ -271,7 +271,8 @@
+          if (result != VK_SUCCESS)
+             goto fail_mem;
+ 
+-         memset(map, use_zero ? 0 : 0xF1, mem->mem->size_B);
++         nvkmd_memset_mapped(mem->mem->flags, map, use_zero ? 0 : 0xF1,
++                            mem->mem->size_B);
+          nvkmd_mem_sync_map_to_gpu(mem->mem, 0, mem->mem->size_B);
+          nvkmd_mem_unmap(mem->mem, 0);
+       } else {
+--- a/src/nouveau/vulkan/nvk_cmd_pool.c
++++ b/src/nouveau/vulkan/nvk_cmd_pool.c
+@@ -150,7 +150,8 @@
+    }
+ 
+    if (unlikely(pdev->debug_flags & NVK_DEBUG_TRASH_MEMORY)) {
+-      memset(mem->mem->map, 0xF1, mem->mem->size_B);
++      nvkmd_memset_mapped(mem->mem->flags, mem->mem->map, 0xF1,
++                         mem->mem->size_B);
+    }
+ 
+    *mem_out = mem;
+--- a/src/nouveau/vulkan/nvk_cmd_draw.c
++++ b/src/nouveau/vulkan/nvk_cmd_draw.c
+@@ -5965,7 +5965,8 @@
+        * for operand B and the upper half of operand A are always zero.
+        */
+       assert(cmd->cond_render_mem->mem->size_B > 32);
+-      memset(cmd->cond_render_mem->mem->map, 0x00, 32);
++      struct nvkmd_mem *mem = cmd->cond_render_mem->mem;
++      nvkmd_memset_mapped(mem->flags, mem->map, 0, 32);
+    }
+    const uint64_t tmp_addr = cmd->cond_render_mem->mem->va->addr;
+ 
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.h
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
+@@ -514,6 +514,9 @@
+    return result;
+ }
+ 
++void nvkmd_memset_mapped(enum nvkmd_mem_flags flags, void *map,
++                         uint8_t value, size_t size);
++
+ void nvkmd_mem_sync_to_gpu(struct nvkmd_mem *mem, bool client_map,
+                            uint64_t offset_B, uint64_t range_B);
+ void nvkmd_mem_sync_from_gpu(struct nvkmd_mem *mem, bool client_map,
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.c
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.c
+@@ -10,6 +10,7 @@
+ #include "util/u_math.h"
+ 
+ #include <inttypes.h>
++#include <string.h>
+ #include <unistd.h>
+ 
+ static void
+@@ -451,6 +452,43 @@
+ }
+ 
+ void
++nvkmd_memset_mapped(enum nvkmd_mem_flags flags, void *map,
++                    uint8_t value, size_t size)
++{
++#if defined(__aarch64__)
++   if (flags & (NVKMD_MEM_LOCAL | NVKMD_MEM_VRAM)) {
++      /* A device-local mapping can be a PCIe BAR. ARM64 libc can use DC ZVA
++       * for a regular memset(), which is unsafe on that aperture. Aligned
++       * volatile stores retain write combining without using cache zeroing.
++       */
++      volatile uint8_t *bytes = map;
++      while (size && (uintptr_t)bytes % sizeof(uint32_t)) {
++         *bytes++ = value;
++         size--;
++      }
++
++      const uint32_t pattern = UINT32_C(0x01010101) * value;
++      volatile uint32_t *words = (volatile uint32_t *)bytes;
++      while (size >= sizeof(*words)) {
++         *words++ = pattern;
++         size -= sizeof(*words);
++      }
++
++      bytes = (volatile uint8_t *)words;
++      while (size) {
++         *bytes++ = value;
++         size--;
++      }
++      return;
++   }
++#else
++   (void)flags;
++#endif
++
++   memset(map, value, size);
++}
++
++void
+ nvkmd_mem_sync_to_gpu(struct nvkmd_mem *mem, bool client_map,
+                       uint64_t offset_B, uint64_t range_B)
+ {

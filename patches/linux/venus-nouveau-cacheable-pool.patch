@@ -1,0 +1,50 @@
+--- a/drivers/gpu/drm/nouveau/nouveau_uvmm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_uvmm.c
+@@ -20,6 +20,10 @@
+  * the corresponding GEMs DMA reservation fence.
+  */
+ 
++#include <linux/dma-buf.h>
++#include <linux/dma-map-ops.h>
++#include <linux/module.h>
++
+ #include "nouveau_drv.h"
+ #include "nouveau_gem.h"
+ #include "nouveau_mem.h"
+@@ -132,6 +136,26 @@
+ 	return nvif_vmm_raw_unmap(vmm, addr, range, page_shift, sparse);
+ }
+ 
++static bool
++nouveau_uvmm_venus_cacheable(const struct nouveau_mem *mem)
++{
++	const struct ttm_buffer_object *bo = mem->base.bo;
++	const struct dma_buf_attachment *attach;
++	const struct dma_buf *buf;
++
++	/* NVK makes host writes visible before each Ada workload submission. */
++	if (mem->drm->client.device.info.family != NV_DEVICE_INFO_V0_ADA ||
++	    !bo || !bo->base.import_attach)
++		return false;
++
++	attach = bo->base.import_attach;
++	buf = attach->dmabuf;
++	return buf->owner && buf->exp_name &&
++	       !strcmp(module_name(buf->owner), "rv_guest_pool") &&
++	       !strcmp(buf->exp_name, "venus_guest_coherent_ram") &&
++	       dev_is_dma_coherent(attach->dev);
++}
++
+ static int
+ nouveau_uvmm_vmm_map(struct nouveau_uvmm *uvmm,
+ 		     u64 addr, u64 range, u8 page_shift,
+@@ -149,7 +173,8 @@
+ 	case NVIF_CLASS_VMM_GM200:
+ 	case NVIF_CLASS_VMM_GP100:
+ 		args.gf100.version = 0;
+-		if (mem->mem.type & NVIF_MEM_VRAM)
++		if ((mem->mem.type & NVIF_MEM_VRAM) ||
++		    nouveau_uvmm_venus_cacheable(mem))
+ 			args.gf100.vol = 0;
+ 		else
+ 			args.gf100.vol = 1;

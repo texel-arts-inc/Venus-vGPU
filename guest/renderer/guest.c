@@ -45,6 +45,7 @@ struct guest_server {
     uint64_t aperture_size;
     int ivfd;
     int poolfd;
+    bool pool_dmabuf;
     uint64_t generation;
     uint64_t session_serial;
     uint32_t context_id;
@@ -479,7 +480,10 @@ static enum rv_ctl_status handle_vram_control(struct guest_server *s,
             fprintf(stderr, "Venus GPU lease table full for %llu bytes\n", (unsigned long long)d->length);
             return RV_CTL_OUT_OF_SPACE;
         }
-        struct rv_pool_alloc alloc = { .bytes = d->length, .map_fd = -1 };
+        struct rv_pool_alloc alloc = {
+            .bytes = d->length, .map_fd = -1,
+            .flags = s->pool_dmabuf ? RV_POOL_ALLOC_DMABUF : 0,
+        };
         if (ioctl(s->poolfd, RV_POOL_IOC_ALLOC, &alloc) < 0) {
             int error = errno;
             fprintf(stderr, "Venus GPU pool request for %llu bytes failed: %s\n",
@@ -498,7 +502,8 @@ static enum rv_ctl_status handle_vram_control(struct guest_server *s,
         const struct virgl_renderer_resource_import_blob_args args = {
             .res_handle = (uint32_t)d->resource_id,
             .blob_mem = VIRGL_RENDERER_BLOB_MEM_GUEST_VRAM,
-            .fd_type = VIRGL_RENDERER_BLOB_FD_TYPE_SHM,
+            .fd_type = s->pool_dmabuf ? VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF :
+                                       VIRGL_RENDERER_BLOB_FD_TYPE_SHM,
             .fd = alloc.map_fd,
             .size = alloc.length,
         };
@@ -865,7 +870,7 @@ static bool guest_pm_accepts_work(enum rv_renderer_pm_phase phase)
 }
 
 static int serve(struct rv_aperture *aperture, uint64_t aperture_size, int fd,
-                 int poolfd, uint32_t guest)
+                 int poolfd, uint32_t guest, bool pool_dmabuf)
 {
     void *command = malloc(RV_COMMAND_LIMIT);
     if (!command)
@@ -881,6 +886,7 @@ static int serve(struct rv_aperture *aperture, uint64_t aperture_size, int fd,
         s->aperture_size = aperture_size;
         s->ivfd = fd;
         s->poolfd = poolfd;
+        s->pool_dmabuf = pool_dmabuf;
         s->context_id = i + 1;
         s->reply_resource = i ? RV_READBACK_RESOURCE + i : RV_REPLY_RESOURCE;
         atomic_init(&s->retired_fence, 0);
@@ -1081,10 +1087,15 @@ int main(int argc, char **argv)
         close(fd);
         return 1;
     }
+    const char *profile = getenv("VENUS_GPU_PROFILE");
+    const bool pool_dmabuf = profile &&
+        (!strcmp(profile, "nouveau") || !strcmp(profile, "nvidia"));
+    fprintf(stderr, "Venus shared-memory import: %s\n",
+            pool_dmabuf ? "DMA-BUF" : "external host memory");
     uint32_t guest;
     int result = 1;
     if (ioctl(fd, VENUS_IVSHMEM_PEER, &guest) == 0)
-        result = serve(aperture, aperture_size, fd, poolfd, guest);
+        result = serve(aperture, aperture_size, fd, poolfd, guest, pool_dmabuf);
     else
         perror("IVSHMEM peer ID");
     virgl_renderer_cleanup(NULL);

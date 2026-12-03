@@ -1015,8 +1015,10 @@ static int apple_dma_map_sg(struct device *dev, struct scatterlist *sg,
 		apple_dma_panic_state(dev, "map_sg in unusable context");
 
 	dma_addrs = kcalloc(mapped, sizeof(*dma_addrs), GFP_KERNEL);
-	if (!dma_addrs)
-		apple_dma_panic_state(dev, "map_sg: alloc failed");
+	if (!dma_addrs) {
+		err_idx = 0;
+		goto rollback;
+	}
 
 	mutex_lock(&ad->batch_lock);
 
@@ -1045,6 +1047,7 @@ static int apple_dma_map_sg(struct device *dev, struct scatterlist *sg,
 
 	mutex_unlock(&ad->batch_lock);
 
+rollback:
 	if (err_idx >= 0) {
 		/* Roll back entries 0..err_idx-1 */
 		int j;
@@ -1065,11 +1068,11 @@ static int apple_dma_map_sg(struct device *dev, struct scatterlist *sg,
 		if (!ad || !ad->orig_dma_ops)
 			APPLE_DMA_CALL_ORIG_VOID(ad, dev,
 						 dma_unmap_sg_attrs(dev, sg,
-								    mapped,
+								    nents,
 								    dir,
 								    attrs));
 		else if (ad->orig_dma_ops->unmap_sg)
-			ad->orig_dma_ops->unmap_sg(dev, sg, mapped, dir, attrs);
+			ad->orig_dma_ops->unmap_sg(dev, sg, nents, dir, attrs);
 		kfree(dma_addrs);
 		return 0;
 	}

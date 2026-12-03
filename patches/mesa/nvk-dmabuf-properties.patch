@@ -1,0 +1,160 @@
+diff --git a/src/nouveau/vulkan/nvk_device_memory.c b/src/nouveau/vulkan/nvk_device_memory.c
+index c4af483..c918ea6 100644
+--- a/src/nouveau/vulkan/nvk_device_memory.c
++++ b/src/nouveau/vulkan/nvk_device_memory.c
+@@ -73,12 +73,13 @@ nvk_GetMemoryFdPropertiesKHR(VkDevice device,
+ {
+    VK_FROM_HANDLE(nvk_device, dev, device);
+    const struct nvk_physical_device *pdev = nvk_device_physical(dev);
+-   struct nvkmd_mem *mem;
++   enum nvkmd_mem_flags mem_flags;
+    VkResult result;
+ 
+    switch (handleType) {
+    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
+-      result = nvkmd_dev_import_dma_buf(dev->nvkmd, &dev->vk.base, fd, &mem);
++      result = nvkmd_dev_query_dma_buf_flags(dev->nvkmd, &dev->vk.base,
++                                            fd, &mem_flags);
+       if (result != VK_SUCCESS)
+          return result;
+       break;
+@@ -107,16 +108,13 @@ nvk_GetMemoryFdPropertiesKHR(VkDevice device,
+        * map the memory.
+        */
+       const enum nvkmd_mem_flags req_flags = type_flags & NVKMD_MEM_CAN_MAP;
+-      if (req_flags & ~mem->flags)
++      if (req_flags & ~mem_flags)
+          continue;
+ 
+       type_bits |= (1 << t);
+    }
+ 
+    pMemoryFdProperties->memoryTypeBits = type_bits;
+-
+-   nvkmd_mem_unref(mem);
+-
+    return VK_SUCCESS;
+ }
+ 
+diff --git a/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau.h b/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau.h
+index 582580a..a46bff7 100644
+--- a/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau.h
++++ b/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau.h
+@@ -80,6 +80,11 @@ VkResult nvkmd_nouveau_alloc_tiled_mem(struct nvkmd_dev *dev,
+                                        enum nvkmd_mem_flags flags,
+                                        struct nvkmd_mem **mem_out);
+ 
++VkResult nvkmd_nouveau_query_dma_buf_flags(struct nvkmd_dev *dev,
++                                             struct vk_object_base *log_obj,
++                                             int fd,
++                                             enum nvkmd_mem_flags *flags_out);
++
+ VkResult nvkmd_nouveau_import_dma_buf(struct nvkmd_dev *dev,
+                                       struct vk_object_base *log_obj,
+                                       int fd, struct nvkmd_mem **mem_out);
+diff --git a/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_dev.c b/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_dev.c
+index ad15c03..7074993 100644
+--- a/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_dev.c
++++ b/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_dev.c
+@@ -96,6 +96,7 @@ const struct nvkmd_dev_ops nvkmd_nouveau_dev_ops = {
+    .get_drm_fd = nvkmd_nouveau_dev_get_drm_fd,
+    .alloc_mem = nvkmd_nouveau_alloc_mem,
+    .alloc_tiled_mem = nvkmd_nouveau_alloc_tiled_mem,
++   .query_dma_buf_flags = nvkmd_nouveau_query_dma_buf_flags,
+    .import_dma_buf = nvkmd_nouveau_import_dma_buf,
+    .alloc_va = nvkmd_nouveau_alloc_va,
+    .create_ctx = nvkmd_nouveau_create_ctx,
+diff --git a/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_mem.c b/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_mem.c
+index 6bd7d7c..cb0cfe8 100644
+--- a/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_mem.c
++++ b/src/nouveau/vulkan/nvkmd/nouveau/nvkmd_nouveau_mem.c
+@@ -176,17 +176,10 @@ nvkmd_nouveau_alloc_tiled_mem(struct nvkmd_dev *_dev,
+                                  va_flags, align_B, mem_out);
+ }
+ 
+-VkResult
+-nvkmd_nouveau_import_dma_buf(struct nvkmd_dev *_dev,
+-                             struct vk_object_base *log_obj,
+-                             int fd, struct nvkmd_mem **mem_out)
++static enum nvkmd_mem_flags
++nouveau_imported_bo_flags(const struct nvkmd_nouveau_dev *dev,
++                          const struct nouveau_ws_bo *bo)
+ {
+-   struct nvkmd_nouveau_dev *dev = nvkmd_nouveau_dev(_dev);
+-
+-   struct nouveau_ws_bo *bo = nouveau_ws_bo_from_dma_buf(dev->ws_dev, fd);
+-   if (bo == NULL)
+-      return vk_errorf(log_obj, VK_ERROR_INVALID_EXTERNAL_HANDLE, "%m");
+-
+    enum nvkmd_mem_flags flags = NVKMD_MEM_SHARED;
+ 
+    /* We always set LOCAL for shared things because we don't know where the
+@@ -205,6 +198,38 @@ nvkmd_nouveau_import_dma_buf(struct nvkmd_dev *_dev,
+        dev->base.pdev->dev_info.type != NV_DEVICE_TYPE_SOC)
+       flags |= NVKMD_MEM_COHERENT;
+ 
++   return flags;
++}
++
++VkResult
++nvkmd_nouveau_query_dma_buf_flags(struct nvkmd_dev *_dev,
++                                  struct vk_object_base *log_obj, int fd,
++                                  enum nvkmd_mem_flags *flags_out)
++{
++   struct nvkmd_nouveau_dev *dev = nvkmd_nouveau_dev(_dev);
++   struct nouveau_ws_bo *bo = nouveau_ws_bo_from_dma_buf(dev->ws_dev, fd);
++
++   if (bo == NULL)
++      return vk_errorf(log_obj, VK_ERROR_INVALID_EXTERNAL_HANDLE, "%m");
++
++   /* A property query needs the GEM flags, not a GPU VA or VM bind. */
++   *flags_out = nouveau_imported_bo_flags(dev, bo);
++   nouveau_ws_bo_destroy(bo);
++   return VK_SUCCESS;
++}
++
++VkResult
++nvkmd_nouveau_import_dma_buf(struct nvkmd_dev *_dev,
++                             struct vk_object_base *log_obj,
++                             int fd, struct nvkmd_mem **mem_out)
++{
++   struct nvkmd_nouveau_dev *dev = nvkmd_nouveau_dev(_dev);
++   struct nouveau_ws_bo *bo = nouveau_ws_bo_from_dma_buf(dev->ws_dev, fd);
++
++   if (bo == NULL)
++      return vk_errorf(log_obj, VK_ERROR_INVALID_EXTERNAL_HANDLE, "%m");
++
++   const enum nvkmd_mem_flags flags = nouveau_imported_bo_flags(dev, bo);
+    return create_mem_or_close_bo(dev, log_obj, flags, bo,
+                                  0 /* va_flags */,
+                                  0 /* va_align_B */,
+diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.h b/src/nouveau/vulkan/nvkmd/nvkmd.h
+index 96dece5..92b1a92 100644
+--- a/src/nouveau/vulkan/nvkmd/nvkmd.h
++++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
+@@ -178,6 +178,10 @@ struct nvkmd_dev_ops {
+                                enum nvkmd_mem_flags flags,
+                                struct nvkmd_mem **mem_out);
+ 
++   VkResult (*query_dma_buf_flags)(struct nvkmd_dev *dev,
++                                   struct vk_object_base *log_obj, int fd,
++                                   enum nvkmd_mem_flags *flags_out);
++
+    VkResult (*import_dma_buf)(struct nvkmd_dev *dev,
+                               struct vk_object_base *log_obj,
+                               int fd, struct nvkmd_mem **mem_out);
+@@ -458,6 +462,14 @@ nvkmd_dev_alloc_mapped_mem(struct nvkmd_dev *dev,
+                            enum nvkmd_mem_map_flags map_flags,
+                            struct nvkmd_mem **mem_out);
+ 
++static inline VkResult MUST_CHECK
++nvkmd_dev_query_dma_buf_flags(struct nvkmd_dev *dev,
++                              struct vk_object_base *log_obj, int fd,
++                              enum nvkmd_mem_flags *flags_out)
++{
++   return dev->ops->query_dma_buf_flags(dev, log_obj, fd, flags_out);
++}
++
+ VkResult MUST_CHECK
+ nvkmd_dev_import_dma_buf(struct nvkmd_dev *dev,
+                          struct vk_object_base *log_obj,

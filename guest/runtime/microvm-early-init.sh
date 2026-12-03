@@ -18,7 +18,7 @@ for arg in "${cmdline[@]}"; do
 done
 root_drive=/dev/vdb
 case "${VENUS_GPU_PROFILE:-}" in
-    amd|intel) root_drive=/dev/vda ;;
+    amd|intel|nouveau) root_drive=/dev/vda ;;
 esac
 for ((attempt = 0; attempt < 100; attempt++)); do
     [[ -b $root_drive ]] && break

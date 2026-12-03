@@ -3,7 +3,7 @@
 set -euo pipefail
 source_dir=$1 build=$2 output=$3 gpu=$4 vram_mib=$5 qemu_img=$6 python=$7
 renderer=$8 virgl_lib=$9 virgl_server=${10} pm_bridge=${11} gpu_power=${12}
-bootstrap=${13} poweroff=${14} external_nvidia=${15:-OFF} mesa_prefix=${16:-/usr}
+bootstrap=${13} poweroff=${14} external_nvidia=${15:-OFF} mesa_prefix=${16:-/usr} nvk_prefix=${17:-}
 source "$source_dir/cmake/gpu-profiles.sh"
 mapfile -t profiles < <(guest_gpu_profiles "$gpu")
 (("${#profiles[@]}"))
@@ -188,18 +188,8 @@ PYDATA
             add_file "$source" "/usr/lib/firmware/$firmware"
         done < <(modinfo -F firmware "$build/guest-modules/nvidia.ko")
     fi
-elif [[ $gpu == nouveau ]]; then
-    icds=(/usr/share/vulkan/icd.d/nouveau_icd*.json)
-    if [[ ${#icds[@]} != 1 || ! -f ${icds[0]} ]]; then
-        echo 'Install Fedora aarch64 mesa-vulkan-drivers with the Nouveau/NVK ICD.' >&2
-        exit 1
-    fi
-    add_file "${icds[0]}" /etc/vulkan/icd.d/nouveau_icd.json
-    nvk_library=$("$python" -c 'import json, sys; print(json.load(open(sys.argv[1]))["ICD"]["library_path"])' "${icds[0]}")
-    if [[ $nvk_library != /* ]]; then
-        nvk_library="/usr/lib64/$nvk_library"
-    fi
-    add_elf "$nvk_library" "$nvk_library"
+fi
+if [[ $gpu == nouveau || $gpu == multi || $gpu == multi-open ]]; then
     declare -A firmware_destinations
     while IFS= read -r firmware; do
         [[ $firmware == nvidia/* ]] || continue
@@ -225,19 +215,19 @@ elif [[ $gpu == nouveau ]]; then
 fi
 
 stage_mesa_icd() {
-    local name=$1 manifest library suffix
-    local -a icds=("$mesa_prefix/share/vulkan/icd.d/"${name}_icd*.json)
+    local name=$1 prefix=$2 manifest library suffix
+    local -a icds=("$prefix/share/vulkan/icd.d/"${name}_icd*.json)
     if [[ ${#icds[@]} != 1 || ! -f ${icds[0]} ]]; then
-        printf 'Missing %s ICD under %s/share/vulkan/icd.d\n' "$name" "$mesa_prefix" >&2
+        printf 'Missing %s ICD under %s/share/vulkan/icd.d\n' "$name" "$prefix" >&2
         return 1
     fi
     manifest=${icds[0]}
     library=$("$python" -c 'import json, sys; print(json.load(open(sys.argv[1]))["ICD"]["library_path"])' "$manifest")
     case $library in
-        /usr/*) library="$mesa_prefix/${library#/usr/}" ;;
+        /usr/*) library="$prefix/${library#/usr/}" ;;
         /*) ;;
         */*) library="$(dirname "$manifest")/$library" ;;
-        *) library="$mesa_prefix/lib64/$library" ;;
+        *) library="$prefix/lib64/$library" ;;
     esac
     suffix=${library##*/}
     add_elf "$library" "/usr/lib64/$suffix"
@@ -269,8 +259,15 @@ stage_firmware_notices() {
     rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n%{SOURCERPM}\n' "$package" > "$destination/source-rpm.txt"
 }
 
-if [[ $gpu == amd || $gpu == multi ]]; then
-    stage_mesa_icd radeon
+if [[ $gpu == nouveau || $gpu == multi || $gpu == multi-open ]]; then
+    stage_mesa_icd nouveau "${nvk_prefix:?Missing the patched NVK build prefix}"
+    add_file "$nvk_prefix/share/drirc.d/00-nvk-defaults.conf" /usr/share/drirc.d/00-nvk-defaults.conf
+    stage_firmware_notices nvidia-gpu-firmware LICENCE.nvidia
+    cp -a "$nvk_prefix/share/licenses/mesa" "$result/guest-gpu-notices/NVK"
+fi
+
+if [[ $gpu == amd || $gpu == multi || $gpu == multi-open ]]; then
+    stage_mesa_icd radeon "$mesa_prefix"
     for config in "$mesa_prefix/share/drirc.d/"*radv*.conf; do
         [[ ! -f $config ]] || add_file "$config" "/usr/share/drirc.d/${config##*/}"
     done
@@ -278,8 +275,8 @@ if [[ $gpu == amd || $gpu == multi ]]; then
     stage_firmware_directory amdgpu
     stage_firmware_notices amd-gpu-firmware LICENSE.amdgpu
 fi
-if [[ $gpu == intel || $gpu == multi ]]; then
-    stage_mesa_icd intel
+if [[ $gpu == intel || $gpu == multi || $gpu == multi-open ]]; then
+    stage_mesa_icd intel "$mesa_prefix"
     for config in "$mesa_prefix/share/drirc.d/"*anv*.conf; do
         [[ ! -f $config ]] || add_file "$config" "/usr/share/drirc.d/${config##*/}"
     done
@@ -326,11 +323,13 @@ for alias in sorted(stage.rglob("*")):
     alias.symlink_to(Path("../" * (len(alias.relative_to(stage).parts) - 1)) / relative)
 PYFIRMWARE
     stage_firmware_notices linux-firmware-whence LICENSE WHENCE
-    mesa_notices="$mesa_prefix/share/licenses/mesa"
-    if [[ $mesa_prefix == /usr && ! -d $mesa_notices ]]; then
-        mesa_notices=/usr/share/licenses/mesa-vulkan-drivers
+    if [[ $gpu != nouveau ]]; then
+        mesa_notices="$mesa_prefix/share/licenses/mesa"
+        if [[ $mesa_prefix == /usr && ! -d $mesa_notices ]]; then
+            mesa_notices=/usr/share/licenses/mesa-vulkan-drivers
+        fi
+        cp -a "$mesa_notices" "$result/guest-gpu-notices/Mesa"
     fi
-    cp -a "$mesa_notices" "$result/guest-gpu-notices/Mesa"
 fi
 
 image_tree=$early
@@ -381,6 +380,13 @@ e2fsck -fn "$work/venus-vram.ext4"
 "$qemu_img" convert -f raw -O qcow2 "$work/venus-vram.ext4" "$result/vram.qcow2"
 "$qemu_img" check "$result/venus-root.qcow2"
 "$qemu_img" check "$result/vram.qcow2"
+if [[ " ${profiles[*]} " == *" nouveau "* ]]; then
+    truncate -s "${vram_mib}M" "$work/venus-nouveau-swap.raw"
+    mkswap --pagesize 4096 --label venus-nvk-swap \
+        --uuid 7bf15a2f-4cc7-4eb4-9b28-4c1d11e44bde "$work/venus-nouveau-swap.raw"
+    "$qemu_img" convert -f raw -O qcow2 "$work/venus-nouveau-swap.raw" "$result/nouveau-swap.qcow2"
+    "$qemu_img" check "$result/nouveau-swap.qcow2"
+fi
 install -m 0644 "$build/kbuild/arch/arm64/boot/Image" "$result/Image"
 "$python" "$source_dir/cmake/fedora-notices.py" "$work/fedora-files.tsv" \
     "$source_dir/licenses/fedora" "$result/guest-fedora-notices"
@@ -388,6 +394,9 @@ rpm -qa --qf '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n' | sort > "$re
 (
     cd "$result"
     files=(Image guest.initrd venus-root.qcow2 vram.qcow2 gpu-profiles builder-rpms.txt)
+    if [[ -f nouveau-swap.qcow2 ]]; then
+        files+=(nouveau-swap.qcow2)
+    fi
     if [[ $external_nvidia == ON ]]; then
         files+=(nvidia-driver.json nvidia-driver-license.txt)
     fi
@@ -398,6 +407,9 @@ rpm -qa --qf '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n' | sort > "$re
     sha256sum "${files[@]}" > SHA256SUMS
 )
 mkdir -p "$output"
+if [[ ! -e $result/nouveau-swap.qcow2 ]]; then
+    rm -f -- "$output/nouveau-swap.qcow2"
+fi
 if [[ $external_nvidia != ON ]]; then
     rm -f -- "$output/nvidia-driver.json" "$output/nvidia-driver-license.txt"
 fi

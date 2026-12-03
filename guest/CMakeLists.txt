@@ -5,13 +5,15 @@ if(NOT CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux"
   message(FATAL_ERROR "Build the guest in a native aarch64 Fedora Linux builder. See guest/README.md.")
 endif()
 
-set(VENUS_GUEST_GPU "none" CACHE STRING "Guest GPU profile (none, nvidia, amd, intel, multi, nouveau)")
-set_property(CACHE VENUS_GUEST_GPU PROPERTY STRINGS none nvidia amd intel multi nouveau)
-set(VENUS_GUEST_MESA_PREFIX "/usr" CACHE PATH "Linux prefix for hardware Vulkan ICD libraries and manifests")
+set(VENUS_GUEST_GPU "none" CACHE STRING "Guest GPU profile (none, nvidia, amd, intel, multi, multi-open, nouveau)")
+set_property(CACHE VENUS_GUEST_GPU PROPERTY STRINGS none nvidia amd intel multi multi-open nouveau)
+set(VENUS_GUEST_MESA_PREFIX "/usr" CACHE PATH "Linux prefix for the RADV and ANV ICD libraries and manifests")
+set(VENUS_GUEST_NVK_ARCHIVE "" CACHE FILEPATH "Local Mesa 26.2.6 release archive for NVK (optional)")
 set(VENUS_GUEST_LINUX_SOURCE "" CACHE PATH "Local clean Linux Git checkout at v7.3.7 (optional)")
 set(VENUS_GUEST_LINUX_ARCHIVE "" CACHE FILEPATH "Local kernel.org Linux 7.3.7 .tar.xz (optional)")
 set(VENUS_GUEST_MODULE_KEY "" CACHE FILEPATH "Private RSA signing key and certificate in a combined PEM")
 set(VENUS_GUEST_NVIDIA_INSTALLER "" CACHE FILEPATH "Local NVIDIA-Linux-aarch64-620.85.02.run")
+set(VENUS_GUEST_NVIDIA_OPEN_ARCHIVE "" CACHE FILEPATH "Local source archive of NVIDIA open kernel modules 620.85.02")
 set(VENUS_GUEST_NVIDIA_SHA256 "877d18c040c4a02246ef0a58df343dc606a3593adb9fc342bc49e6fd36f8bdf2")
 option(VENUS_GUEST_EXTERNAL_NVIDIA "Build the guest for first-launch NVIDIA driver provisioning" OFF)
 if(VENUS_GUEST_EXTERNAL_NVIDIA AND NOT VENUS_GUEST_GPU MATCHES "^(nvidia|multi)$")
@@ -27,15 +29,15 @@ if(NOT guest_processors)
 endif()
 set(VENUS_GUEST_JOBS "${guest_processors}" CACHE STRING "Parallel Linux kernel build jobs")
 
-if(NOT VENUS_GUEST_GPU MATCHES "^(none|nvidia|amd|intel|multi|nouveau)$")
-  message(FATAL_ERROR "VENUS_GUEST_GPU must be none, nvidia, amd, intel, multi or nouveau.")
+if(NOT VENUS_GUEST_GPU MATCHES "^(none|nvidia|amd|intel|multi|multi-open|nouveau)$")
+  message(FATAL_ERROR "VENUS_GUEST_GPU must be none, nvidia, amd, intel, multi, multi-open or nouveau.")
 endif()
 foreach(value VENUS_GUEST_JOBS VENUS_GUEST_SOURCE_DATE_EPOCH VENUS_GUEST_VRAM_SIZE_MIB)
   if(NOT "${${value}}" MATCHES "^[1-9][0-9]*$")
     message(FATAL_ERROR "${value} must be a positive integer")
   endif()
 endforeach()
-foreach(path VENUS_GUEST_LINUX_SOURCE VENUS_GUEST_LINUX_ARCHIVE VENUS_GUEST_MODULE_KEY VENUS_GUEST_NVIDIA_INSTALLER)
+foreach(path VENUS_GUEST_LINUX_SOURCE VENUS_GUEST_LINUX_ARCHIVE VENUS_GUEST_MODULE_KEY VENUS_GUEST_NVIDIA_INSTALLER VENUS_GUEST_NVIDIA_OPEN_ARCHIVE)
   if(${path} AND NOT EXISTS "${${path}}")
     message(FATAL_ERROR "${path} does not exist: ${${path}}")
   endif()
@@ -48,7 +50,7 @@ if(VENUS_GUEST_GPU MATCHES "^(nvidia|multi)$")
   if(NOT VENUS_GUEST_NVIDIA_INSTALLER AND NOT VENUS_GUEST_DOWNLOAD_NVIDIA)
     message(FATAL_ERROR "Set VENUS_GUEST_NVIDIA_INSTALLER or enable VENUS_GUEST_DOWNLOAD_NVIDIA.")
   endif()
-elseif(VENUS_GUEST_NVIDIA_INSTALLER OR VENUS_GUEST_DOWNLOAD_NVIDIA)
+elseif(VENUS_GUEST_NVIDIA_INSTALLER OR VENUS_GUEST_DOWNLOAD_NVIDIA OR VENUS_GUEST_NVIDIA_OPEN_ARCHIVE)
   message(FATAL_ERROR "NVIDIA installer inputs require the nvidia or multi guest profile.")
 endif()
 
@@ -104,6 +106,42 @@ endforeach()
 
 include(ExternalProject)
 find_package(Git REQUIRED)
+
+if(VENUS_GUEST_GPU MATCHES "^(nouveau|multi|multi-open)$")
+  set(nvk_archive "https://archive.mesa3d.org/mesa-26.2.6.tar.xz")
+  if(VENUS_GUEST_NVK_ARCHIVE)
+    set(nvk_archive "${VENUS_GUEST_NVK_ARCHIVE}")
+  endif()
+  set(nvk_patch "${PROJECT_SOURCE_DIR}/patches/mesa/nvk-bar1-clears.patch")
+  set(nvk_dma_buf_patch "${PROJECT_SOURCE_DIR}/patches/mesa/nvk-dmabuf-properties.patch")
+  set(nvk_host_writes_patch "${PROJECT_SOURCE_DIR}/patches/mesa/nvk-venus-host-writes.patch")
+  string(JOIN "|" nvk_patch_argument "${nvk_patch}" "${nvk_dma_buf_patch}" "${nvk_host_writes_patch}")
+  set(nvk_stage "${guest_build}/nvk-stage")
+  set(nvk_prefix "${nvk_stage}/usr")
+  ExternalProject_Add(venus-guest-nvk
+    URL "${nvk_archive}"
+    URL_HASH SHA256=b9436b3e1a8be76fbd4823dc884f90596ab7c6ac5e1867a305e66ffccfb31a92
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    LIST_SEPARATOR "|"
+    PATCH_COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=<SOURCE_DIR>" "-DGIT=${GIT_EXECUTABLE}"
+      "-DPATCH_FILES=${nvk_patch_argument}" -P "${PROJECT_SOURCE_DIR}/cmake/ApplyPatches.cmake"
+    CONFIGURE_COMMAND "${GUEST_MESON}" setup <BINARY_DIR> <SOURCE_DIR>
+      --prefix=/usr --libdir=lib64 --buildtype=release
+      -Dplatforms= -Dgallium-drivers= -Dvulkan-drivers=nouveau
+      -Dglx=disabled -Degl=disabled -Dgles1=disabled -Dgles2=disabled
+      -Dopengl=false -Dvideo-codecs= -Dbuild-tests=false -Dstrip=true
+    BUILD_COMMAND "${GUEST_NINJA}" -C <BINARY_DIR> -j "${VENUS_GUEST_JOBS}"
+    INSTALL_COMMAND "${CMAKE_COMMAND}" -E env "DESTDIR=${nvk_stage}"
+      "${GUEST_NINJA}" -C <BINARY_DIR> install
+      COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=<SOURCE_DIR>"
+        "-DOUTPUT_DIR=${nvk_prefix}/share/licenses/mesa" -P "${guest_dir}/cmake/StageNvkLicenses.cmake"
+    USES_TERMINAL_BUILD TRUE EXCLUDE_FROM_ALL TRUE)
+  ExternalProject_Add_StepDependencies(venus-guest-nvk patch "${nvk_patch}" "${nvk_dma_buf_patch}"
+    "${nvk_host_writes_patch}" "${PROJECT_SOURCE_DIR}/cmake/ApplyPatches.cmake")
+  ExternalProject_Add_StepDependencies(venus-guest-nvk install "${guest_dir}/cmake/StageNvkLicenses.cmake")
+  ExternalProject_Get_Property(venus-guest-nvk stamp_dir)
+  set(nvk_dependency venus-guest-nvk "${stamp_dir}/venus-guest-nvk-install")
+endif()
 set(kernel_commit "c75c928bb4af01748aa107d9fb254e7ac79c49a9")
 set(kernel_sha256 "c4cbb90c12f90d59e49320b9ab0b5e7b7de0c15dd56ede5bc0c81ba16b30e59d")
 set(linux_source "${guest_build}/linux-source")
@@ -123,18 +161,41 @@ else()
     GIT_TAG "${kernel_commit}" GIT_PROGRESS TRUE UPDATE_DISCONNECTED TRUE)
 endif()
 set(linux_pm_patch "${PROJECT_SOURCE_DIR}/patches/linux/venus-drm-pm.patch")
+set(linux_nouveau_pm_patch "${PROJECT_SOURCE_DIR}/patches/linux/venus-nouveau-pm.patch")
+set(linux_nouveau_cache_patch "${PROJECT_SOURCE_DIR}/patches/linux/venus-nouveau-cacheable-pool.patch")
+set(linux_gsp_cleanup_patch "${PROJECT_SOURCE_DIR}/patches/linux/venus-gsp-dma-cleanup.patch")
 ExternalProject_Add(venus-linux-source
   ${linux_download}
+  LIST_SEPARATOR "|"
   SOURCE_DIR "${linux_source}"
   PATCH_COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=<SOURCE_DIR>" "-DGIT=${GIT_EXECUTABLE}"
-    "-DPATCH_FILES=${linux_pm_patch}" -P "${PROJECT_SOURCE_DIR}/cmake/ApplyPatches.cmake"
+    "-DPATCH_FILES=${linux_pm_patch}|${linux_nouveau_pm_patch}|${linux_gsp_cleanup_patch}|${linux_nouveau_cache_patch}" -P "${PROJECT_SOURCE_DIR}/cmake/ApplyPatches.cmake"
   CONFIGURE_COMMAND "" BUILD_COMMAND "" INSTALL_COMMAND "" EXCLUDE_FROM_ALL TRUE)
 set(linux_stamp "${guest_build}/venus-linux-source-prefix/src/venus-linux-source-stamp/venus-linux-source-patch")
-ExternalProject_Add_StepDependencies(venus-linux-source patch "${linux_pm_patch}"
+ExternalProject_Add_StepDependencies(venus-linux-source patch "${linux_pm_patch}" "${linux_nouveau_pm_patch}" "${linux_gsp_cleanup_patch}" "${linux_nouveau_cache_patch}"
   "${PROJECT_SOURCE_DIR}/cmake/ApplyPatches.cmake")
 
 set(nvidia_archive "")
+set(nvidia_open_dir "")
+set(nvidia_open_target "")
 if(VENUS_GUEST_GPU MATCHES "^(nvidia|multi)$")
+  set(nvidia_open_archive "https://codeload.github.com/NVIDIA/open-gpu-kernel-modules/tar.gz/refs/tags/620.85.02")
+  if(VENUS_GUEST_NVIDIA_OPEN_ARCHIVE)
+    set(nvidia_open_archive "${VENUS_GUEST_NVIDIA_OPEN_ARCHIVE}")
+  endif()
+  set(nvidia_open_dir "${guest_build}/nvidia-open-source")
+  set(nvidia_open_patch "${PROJECT_SOURCE_DIR}/patches/nvidia-open/venus-pool-cache.patch")
+  set(nvidia_open_target venus-nvidia-open-source)
+  ExternalProject_Add(${nvidia_open_target}
+    EXCLUDE_FROM_ALL TRUE
+    URL "${nvidia_open_archive}"
+    URL_HASH SHA256=afdbd06c129d83834caee49d9764ac8fe0afb2dd07e6030db776ef18befaad58
+    DOWNLOAD_EXTRACT_TIMESTAMP FALSE
+    SOURCE_DIR "${nvidia_open_dir}"
+    PATCH_COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=<SOURCE_DIR>" "-DGIT=${GIT_EXECUTABLE}"
+      "-DPATCH_FILES=${nvidia_open_patch}" -P "${PROJECT_SOURCE_DIR}/cmake/ApplyPatches.cmake"
+    CONFIGURE_COMMAND "" BUILD_COMMAND "" INSTALL_COMMAND "")
+
   set(nvidia_base_url "https://download.nvidia.com/XFree86/Linux-aarch64/620.85.02")
   set(nvidia_license_sha256 "c692fb14ad4f499c6aee1b9e144e6905148c420e6225b17cb2937366c1e507ad")
   set(nvidia_license "${guest_build}/NVIDIA-620.85.02-license.txt")
@@ -173,8 +234,9 @@ add_custom_command(
           "${BASH_PROGRAM}" "${guest_dir}/cmake/build-kernel.sh"
           "${guest_dir}" "${guest_build}" "${GNU_MAKE}" "${GUEST_GCC}" "${VENUS_GUEST_JOBS}"
           "${VENUS_GUEST_GPU}" "${linux_source}"
-          "${VENUS_GUEST_MODULE_KEY}" "${nvidia_archive}" "${VENUS_GUEST_NVIDIA_SHA256}"
-  DEPENDS venus-linux-source "${linux_stamp}" ${nvidia_archive} "${guest_build}/guest-inputs"
+          "${VENUS_GUEST_MODULE_KEY}" "${nvidia_archive}" "${VENUS_GUEST_NVIDIA_SHA256}" "${nvidia_open_dir}"
+  DEPENDS venus-linux-source "${linux_stamp}" ${nvidia_archive} ${nvidia_open_target}
+          ${nvidia_open_patch} "${guest_build}/guest-inputs"
           "${guest_dir}/kernel/linux-7.3.3.config" "${guest_dir}/cmake/build-kernel.sh"
           "${guest_dir}/cmake/gpu-profiles.sh"
           ${kernel_module_inputs} ${VENUS_GUEST_MODULE_KEY}
@@ -189,14 +251,18 @@ set(guest_files "${guest_artifacts}/Image" "${guest_artifacts}/guest.initrd"
                 "${guest_artifacts}/venus-root.qcow2" "${guest_artifacts}/vram.qcow2"
                 "${guest_artifacts}/gpu-profiles" "${guest_artifacts}/SHA256SUMS" "${guest_artifacts}/builder-rpms.txt"
                 "${guest_artifacts}/guest-fedora-notices/Components.tsv" ${driver_manifest})
-if(VENUS_GUEST_GPU MATCHES "^(amd|intel|multi)$")
+if(VENUS_GUEST_GPU MATCHES "^(amd|intel|multi|multi-open|nouveau)$")
   set(gpu_notices "${guest_artifacts}/guest-gpu-notices")
+  if(VENUS_GUEST_GPU MATCHES "^(nouveau|multi|multi-open)$")
+    list(APPEND guest_files "${guest_artifacts}/nouveau-swap.qcow2"
+                          "${gpu_notices}/nvidia-gpu-firmware/LICENCE.nvidia")
+  endif()
   list(APPEND guest_files "${gpu_notices}/linux-firmware-whence/WHENCE"
                          "${gpu_notices}/linux-firmware-whence/LICENSE")
-  if(VENUS_GUEST_GPU MATCHES "^(amd|multi)$")
+  if(VENUS_GUEST_GPU MATCHES "^(amd|multi|multi-open)$")
     list(APPEND guest_files "${gpu_notices}/amd-gpu-firmware/LICENSE.amdgpu")
   endif()
-  if(VENUS_GUEST_GPU MATCHES "^(intel|multi)$")
+  if(VENUS_GUEST_GPU MATCHES "^(intel|multi|multi-open)$")
     list(APPEND guest_files "${gpu_notices}/intel-gpu-firmware/LICENSE.xe"
                            "${gpu_notices}/intel-gpu-firmware/LICENSE.i915")
   endif()
@@ -212,8 +278,8 @@ add_custom_command(
           "$<TARGET_FILE:venus-guest-renderer>" "${virgl_lib}" "${virgl_server}"
           "$<TARGET_FILE:venus-guest-bridge>" "$<TARGET_FILE:venus-guest-power>"
           "$<TARGET_FILE:venus-guest-bootstrap>" "$<TARGET_FILE:venus-guest-poweroff>"
-          "${VENUS_GUEST_EXTERNAL_NVIDIA}" "${VENUS_GUEST_MESA_PREFIX}"
-  DEPENDS "${guest_kernel_stamp}" "${virgl_lib}" "${virgl_server}" "${guest_build}/guest-inputs"
+          "${VENUS_GUEST_EXTERNAL_NVIDIA}" "${VENUS_GUEST_MESA_PREFIX}" "${nvk_prefix}"
+  DEPENDS "${guest_kernel_stamp}" ${nvk_dependency} "${virgl_lib}" "${virgl_server}" "${guest_build}/guest-inputs"
           venus-guest-renderer venus-guest-bridge venus-guest-power venus-guest-bootstrap venus-guest-poweroff
           "${guest_dir}/cmake/build-images.sh" "${guest_dir}/cmake/gpu-profiles.sh" "${guest_dir}/cmake/label-ext4.py" "${guest_dir}/cmake/fedora-notices.py" ${guest_runtime_inputs} ${fedora_notice_inputs}
   USES_TERMINAL VERBATIM)

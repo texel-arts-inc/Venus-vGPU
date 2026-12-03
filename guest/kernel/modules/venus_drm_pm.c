@@ -17,6 +17,7 @@ struct venus_drm_pm_driver {
 };
 
 static const struct venus_drm_pm_driver drivers[] = {
+	{ PCI_VENDOR_ID_NVIDIA, "nouveau", "nouveau_venus_pm" },
 	{ PCI_VENDOR_ID_ATI, "amdgpu", "amdgpu_venus_pm" },
 	{ PCI_VENDOR_ID_INTEL, "xe", "xe_venus_pm" },
 };

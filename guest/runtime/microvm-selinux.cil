@@ -5,6 +5,7 @@
 (type venus_microvm_nvidia_proc_t)
 (type venus_microvm_drm_proc_t)
 (type venus_microvm_vram_t)
+(type venus_microvm_swap_t)
 
 (typeattributeset domain (venus_microvm_bridge_t venus_microvm_power_t))
 (typeattributeset file_type (venus_microvm_bridge_exec_t venus_microvm_power_exec_t venus_microvm_vram_t))
@@ -17,6 +18,7 @@
 (roletype object_r venus_microvm_nvidia_proc_t)
 (roletype object_r venus_microvm_drm_proc_t)
 (roletype object_r venus_microvm_vram_t)
+(roletype object_r venus_microvm_swap_t)
 
 (typetransition init_t venus_microvm_bridge_exec_t process venus_microvm_bridge_t)
 (allow init_t venus_microvm_bridge_t (process (transition sigkill signal getattr)))
@@ -70,6 +72,11 @@
 (allow venus_microvm_power_t venus_microvm_drm_proc_t (file (getattr open write)))
 (allow venus_microvm_power_t var_t (dir (search)))
 (allow venus_microvm_power_t var_lib_t (dir (search)))
+(allow venus_microvm_swap_t device_t (filesystem (associate)))
+(allow setfiles_t venus_microvm_swap_t (blk_file (getattr relabelto)))
+(allow init_t venus_microvm_swap_t (blk_file (getattr)))
+(allow venus_microvm_power_t device_t (dir (search)))
+(allow venus_microvm_power_t venus_microvm_swap_t (blk_file (getattr open read write)))
 
 ; NVIDIA creates an unnamed file on the dedicated ext4 scratch volume to save VRAM.
 (allow venus_microvm_vram_t fs_t (filesystem (associate)))

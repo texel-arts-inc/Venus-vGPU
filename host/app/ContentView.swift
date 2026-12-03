@@ -10,6 +10,7 @@ struct ContentView: View {
     @State private var confirmNVIDIAUninstall = false
     @State private var confirmUninstall = false
     @State private var showingLicenses = false
+    @AppStorage("useProprietaryNVIDIA") private var useProprietaryNVIDIA = false
     @State private var uninstallAfterShutdown = false
 
     var body: some View {
@@ -39,7 +40,11 @@ struct ContentView: View {
                         .textSelection(.enabled)
                     Spacer()
                     SetupActionButton(microVM.running || microVM.disconnecting ? "Disconnect GPU" : "Start Venus") {
-                        if microVM.running { microVM.stop() } else { microVM.start(nvidiaReady: nvidiaSetup.ready) }
+                        if microVM.running {
+                            microVM.stop()
+                        } else {
+                            microVM.start(nvidiaReady: nvidiaSetup.ready, useProprietaryNVIDIA: useProprietaryNVIDIA)
+                        }
                     }
                     .disabled(microVM.disconnecting || (!microVM.running &&
                               (!activationManager.isExtensionKnownActive || nvidiaSetup.busy)))
@@ -66,9 +71,6 @@ struct ContentView: View {
             microVM.driverChanged(active: active)
         }
         .onChange(of: microVM.readyGPUs) { _, _ in vulkan.refresh() }
-        .onChange(of: microVM.gpus.contains(where: \.needsNVIDIADownload)) { _, hasNVIDIA in
-            if hasNVIDIA { nvidiaSetup.showAgreement() }
-        }
         .sheet(isPresented: $nvidiaSetup.showingAgreement) { NVIDIAAgreementView(setup: nvidiaSetup) }
         .sheet(isPresented: $showingLicenses) { LicenseView() }
         .onChange(of: microVM.disconnecting) { _, disconnecting in
@@ -84,7 +86,7 @@ struct ContentView: View {
             Button("Cancel", role: .cancel) {}
             Button("Uninstall NVIDIA Driver", role: .destructive) { uninstallNVIDIADriver() }
         } message: {
-            Text("This removes the driver download and its license acceptance. Download the driver again before starting Venus.")
+            Text("This removes the driver download and its license acceptance. Venus will use Mesa NVK when it is available.")
         }
         .alert("Uninstall Venus vGPU?", isPresented: $confirmUninstall) {
             Button("Cancel", role: .cancel) {}
@@ -160,13 +162,15 @@ struct ContentView: View {
     private var nvidiaDriverRow: some View {
         let ready = nvidiaSetup.ready
         return ChecklistRow(
-            title: ready ? "NVIDIA driver downloaded" : "NVIDIA driver setup",
+            title: "Optional NVIDIA driver",
             detail: ready ? nvidiaSetup.updateStatus
-                : "Review the agreement and download the driver directly from NVIDIA.",
-            state: ready ? .ok : .needsAction
+                : "Download the proprietary driver if you prefer it to Mesa NVK.",
+            state: ready ? .ok : .optional
         ) {
             VStack(alignment: .trailing, spacing: 6) {
                 if ready {
+                    Toggle("Use proprietary NVIDIA driver", isOn: $useProprietaryNVIDIA)
+                        .disabled(!canChangeNVIDIADriver)
                     HStack(spacing: 8) {
                         SetupActionButton(nvidiaSetup.checkingUpdate ? "Checking…" : "Check for Updates") {
                             Task { await nvidiaSetup.checkForUpdates() }
@@ -195,6 +199,7 @@ struct ContentView: View {
         guard canChangeNVIDIADriver else { return }
         do {
             try nvidiaSetup.uninstallDriver()
+            useProprietaryNVIDIA = false
             statusMessage = "Downloaded NVIDIA driver removed."
         } catch {
             statusMessage = "Could not remove the downloaded driver. \(error.localizedDescription)"
@@ -394,6 +399,7 @@ private struct SetupActionButton: View {
 
 private enum RowState {
     case ok
+    case optional
     case needsAction
     case pending
 }
@@ -443,6 +449,9 @@ private struct ChecklistRow<Trailing: View>: View {
         case .needsAction:
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange)
+        case .optional:
+            Image(systemName: "arrow.down.circle")
+                .foregroundStyle(.secondary)
         case .pending:
             ProgressView().controlSize(.small)
         }

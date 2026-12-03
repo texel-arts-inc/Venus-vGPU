@@ -1,0 +1,73 @@
+diff --git a/kernel-open/common/inc/nv.h b/kernel-open/common/inc/nv.h
+index f29a34b..047257c 100644
+--- a/kernel-open/common/inc/nv.h
++++ b/kernel-open/common/inc/nv.h
+@@ -1088,6 +1088,7 @@ void NV_API_CALL nv_dma_release_sgt(struct sg_table *, struct drm_gem_object *);
+ NV_STATUS NV_API_CALL nv_dma_import_dma_buf      (nv_dma_device_t *, struct dma_buf *, NvBool, NvU32 *, struct sg_table **, nv_dma_buf_t **);
+ NV_STATUS NV_API_CALL nv_dma_import_from_fd      (nv_dma_device_t *, NvS32, NvBool, NvU32 *, struct sg_table **, nv_dma_buf_t **);
+ void      NV_API_CALL nv_dma_release_dma_buf     (nv_dma_buf_t *);
++NvBool    NV_API_CALL nv_dma_venus_pool_cacheable(nv_dma_buf_t *);
+ 
+ void      NV_API_CALL nv_schedule_uvm_isr        (nv_state_t *);
+ 
+diff --git a/kernel-open/nvidia/nv-dmabuf.c b/kernel-open/nvidia/nv-dmabuf.c
+index e442c6f..e19e90f 100644
+--- a/kernel-open/nvidia/nv-dmabuf.c
++++ b/kernel-open/nvidia/nv-dmabuf.c
+@@ -1993,6 +1993,23 @@ NV_STATUS NV_API_CALL nv_dma_import_from_fd
+ #endif // CONFIG_DMA_SHARED_BUFFER
+ }
+ 
++NvBool NV_API_CALL nv_dma_venus_pool_cacheable(nv_dma_buf_t *import_priv)
++{
++#if defined(CONFIG_DMA_SHARED_BUFFER)
++    struct dma_buf *buf = import_priv->dma_buf;
++
++    /* Only the signed Venus guest pool owns and exports these ordinary
++     * DMA-coherent RAM pages. Never change caching for external exporters or
++     * peer/MMIO memory.
++     */
++    return buf->owner && !strcmp(module_name(buf->owner), "rv_guest_pool") &&
++           buf->exp_name && !strcmp(buf->exp_name, "venus_guest_coherent_ram") &&
++           dev_is_dma_coherent(import_priv->dma_attach->dev);
++#else
++    return NV_FALSE;
++#endif
++}
++
+ void NV_API_CALL nv_dma_release_dma_buf
+ (
+     nv_dma_buf_t *import_priv
+diff --git a/src/nvidia/arch/nvalloc/unix/include/nv.h b/src/nvidia/arch/nvalloc/unix/include/nv.h
+index 75a5d3f..2bfa632 100644
+--- a/src/nvidia/arch/nvalloc/unix/include/nv.h
++++ b/src/nvidia/arch/nvalloc/unix/include/nv.h
+@@ -1086,6 +1086,7 @@ void NV_API_CALL nv_dma_release_sgt(struct sg_table *, struct drm_gem_object *);
+ NV_STATUS NV_API_CALL nv_dma_import_dma_buf      (nv_dma_device_t *, struct dma_buf *, NvBool, NvU32 *, struct sg_table **, nv_dma_buf_t **);
+ NV_STATUS NV_API_CALL nv_dma_import_from_fd      (nv_dma_device_t *, NvS32, NvBool, NvU32 *, struct sg_table **, nv_dma_buf_t **);
+ void      NV_API_CALL nv_dma_release_dma_buf     (nv_dma_buf_t *);
++NvBool    NV_API_CALL nv_dma_venus_pool_cacheable(nv_dma_buf_t *);
+ 
+ void      NV_API_CALL nv_schedule_uvm_isr        (nv_state_t *);
+ 
+diff --git a/src/nvidia/arch/nvalloc/unix/src/osmemdesc.c b/src/nvidia/arch/nvalloc/unix/src/osmemdesc.c
+index 43524f0..14c4f00 100644
+--- a/src/nvidia/arch/nvalloc/unix/src/osmemdesc.c
++++ b/src/nvidia/arch/nvalloc/unix/src/osmemdesc.c
+@@ -1141,6 +1141,16 @@ osCreateOsDescriptorFromDmaBufPtr
+         return rmStatus;
+     }
+ 
++    /* Match GPU caching of pinned write-back host RAM for the trusted
++     * Venus pool. Ordinary Vulkan synchronization still governs ownership.
++     */
++    if (FLD_TEST_DRF(OS02, _FLAGS, _COHERENCY, _WRITE_BACK, flags) &&
++        !FLD_TEST_DRF(OS02, _FLAGS, _ALLOC_TYPE_SYNCPOINT, _APERTURE, flags) &&
++        nv_dma_venus_pool_cacheable(pImportPriv))
++    {
++        flags = FLD_SET_DRF(OS02, _FLAGS, _GPU_CACHEABLE, _YES, flags);
++    }
++
+     return _createMemdescFromDmaBuf(pGpu, flags, pImportPriv,
+                                     pImportSgt,
+                                     size, ppMemDesc, ppPrivate);

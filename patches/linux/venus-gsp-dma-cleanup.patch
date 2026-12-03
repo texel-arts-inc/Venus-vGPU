@@ -1,0 +1,62 @@
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/gsp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/gsp.c
+@@ -1566,21 +1566,31 @@
+ 	return 0;
+ }
+ 
++static void
++nvkm_gsp_sg_free_pages(struct sg_table *sgt)
++{
++	struct scatterlist *sgl;
++	int i;
++
++	for_each_sgtable_sg(sgt, sgl, i) {
++		struct page *page = sg_page(sgl);
++
++		if (page)
++			__free_page(page);
++	}
++
++	sg_free_table(sgt);
++	*sgt = (struct sg_table){};
++}
++
+ void
+ nvkm_gsp_sg_free(struct nvkm_device *device, struct sg_table *sgt)
+ {
+-	struct scatterlist *sgl;
+-	int i;
++	if (!sgt->sgl)
++		return;
+ 
+ 	dma_unmap_sgtable(device->dev, sgt, DMA_BIDIRECTIONAL, 0);
+-
+-	for_each_sgtable_sg(sgt, sgl, i) {
+-		struct page *page = sg_page(sgl);
+-
+-		__free_page(page);
+-	}
+-
+-	sg_free_table(sgt);
++	nvkm_gsp_sg_free_pages(sgt);
+ }
+ 
+ int
+@@ -1598,7 +1608,7 @@
+ 		struct page *page = alloc_page(GFP_KERNEL);
+ 
+ 		if (!page) {
+-			nvkm_gsp_sg_free(device, sgt);
++			nvkm_gsp_sg_free_pages(sgt);
+ 			return -ENOMEM;
+ 		}
+ 
+@@ -1607,7 +1617,7 @@
+ 
+ 	ret = dma_map_sgtable(device->dev, sgt, DMA_BIDIRECTIONAL, 0);
+ 	if (ret)
+-		nvkm_gsp_sg_free(device, sgt);
++		nvkm_gsp_sg_free_pages(sgt);
+ 
+ 	return ret;
+ }

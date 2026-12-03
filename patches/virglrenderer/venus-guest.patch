@@ -372,7 +372,17 @@
              dev->base.handle.device, "vkGetMemoryHostPointerPropertiesEXT");
 --- a/src/venus/vkr_device_memory.c
 +++ b/src/venus/vkr_device_memory.c
-@@ -301,12 +301,64 @@
+@@ -293,20 +293,103 @@
+    struct vkr_context *ctx = dispatch->data;
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vkr_physical_device *physical_dev = dev->physical_device;
++   struct vn_device_proc_table *vk = &dev->proc_table;
+ 
+    VkMemoryAllocateInfo *alloc_info = (VkMemoryAllocateInfo *)args->pAllocateInfo;
+    const uint32_t mem_type_index = alloc_info->memoryTypeIndex;
+-   if (unlikely(mem_type_index >= physical_dev->memory_properties.memoryTypeCount)) {
++   if (unlikely(mem_type_index >= physical_dev->client_memory_type_count)) {
+       args->ret = VK_ERROR_UNKNOWN;
        return;
     }
  
@@ -390,43 +400,73 @@
 +      alloc_info, VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA);
 +   VkImportMemoryResourceInfoMESA *resource_info = resource_node
 +      ? (VkImportMemoryResourceInfoMESA *)resource_node->pNext : NULL;
++   bool lease_dmabuf = false;
 +   if (resource_info && resource_info->resourceId >= 0x40000000u &&
 +       resource_info->resourceId < 0x80000000u) {
-+      if (!physical_dev->EXT_external_memory_host ||
-+          !dev->GetMemoryHostPointerPropertiesEXT) {
-+         vkr_log("guest RAM import needs VK_EXT_external_memory_host");
++      struct vkr_resource *lease = vkr_context_get_resource(ctx, resource_info->resourceId);
++      if (!lease || alloc_info->allocationSize > lease->size) {
 +         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
 +         return;
 +      }
-+      host_ram_res = vkr_context_get_resource(ctx, resource_info->resourceId);
-+      if (!host_ram_res || host_ram_res->fd_type != VIRGL_RESOURCE_FD_SHM ||
-+          !host_ram_res->u.data || alloc_info->allocationSize > host_ram_res->size ||
-+          ((uintptr_t)host_ram_res->u.data & (getpagesize() - 1))) {
-+         vkr_log("guest RAM resource %#x is missing, undersized or misaligned", resource_info->resourceId);
-+         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
-+         return;
++
++      if (lease->fd_type == VIRGL_RESOURCE_FD_DMABUF) {
++         if (!physical_dev->EXT_external_memory_dma_buf || !vk->GetMemoryFdPropertiesKHR) {
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++         VkMemoryFdPropertiesKHR props = {
++            .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
++         };
++         args->ret = vk->GetMemoryFdPropertiesKHR(dev->base.handle.device,
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, lease->u.fd, &props);
++         if (args->ret != VK_SUCCESS) {
++            vkr_log("guest RAM DMA-BUF query failed: %d", args->ret);
++            return;
++         }
++         if (!(props.memoryTypeBits & (1u << mem_type_index))) {
++            vkr_log("guest RAM DMA-BUF memory type %u is outside supported mask %#x",
++                    mem_type_index, props.memoryTypeBits);
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++         alloc_info->allocationSize = lease->size;
++         lease_dmabuf = true;
++      } else {
++         if (!physical_dev->EXT_external_memory_host ||
++             !dev->GetMemoryHostPointerPropertiesEXT) {
++            vkr_log("guest RAM import needs VK_EXT_external_memory_host");
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++         host_ram_res = lease;
++         if (host_ram_res->fd_type != VIRGL_RESOURCE_FD_SHM || !host_ram_res->u.data ||
++             ((uintptr_t)host_ram_res->u.data & (getpagesize() - 1))) {
++            vkr_log("guest RAM resource %#x is missing, undersized or misaligned", resource_info->resourceId);
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++         args->ret = dev->GetMemoryHostPointerPropertiesEXT(
++            dev->base.handle.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++            host_ram_res->u.data, &resource_host_props);
++         if (args->ret != VK_SUCCESS) {
++            vkr_log("guest RAM host pointer query failed: %d", args->ret);
++            return;
++         }
++         if (!(resource_host_props.memoryTypeBits & (1u << mem_type_index))) {
++            vkr_log("guest RAM memory type %u is outside supported mask %#x",
++                    mem_type_index, resource_host_props.memoryTypeBits);
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++         local_resource_host_import = (VkImportMemoryHostPointerInfoEXT){
++            .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
++            .pNext = resource_info->pNext,
++            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++            .pHostPointer = host_ram_res->u.data,
++         };
++         resource_node->pNext = (const struct VkBaseInStructure *)&local_resource_host_import;
++         vkr_resource_ref(host_ram_res);
 +      }
-+      args->ret = dev->GetMemoryHostPointerPropertiesEXT(
-+         dev->base.handle.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-+         host_ram_res->u.data, &resource_host_props);
-+      if (args->ret != VK_SUCCESS) {
-+         vkr_log("guest RAM host pointer query failed: %d", args->ret);
-+         return;
-+      }
-+      if (!(resource_host_props.memoryTypeBits & (1u << mem_type_index))) {
-+         vkr_log("guest RAM memory type %u is outside supported mask %#x",
-+                 mem_type_index, resource_host_props.memoryTypeBits);
-+         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
-+         return;
-+      }
-+      local_resource_host_import = (VkImportMemoryHostPointerInfoEXT){
-+         .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
-+         .pNext = resource_info->pNext,
-+         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-+         .pHostPointer = host_ram_res->u.data,
-+      };
-+      resource_node->pNext = (const struct VkBaseInStructure *)&local_resource_host_import;
-+      vkr_resource_ref(host_ram_res);
 +   }
 +
 +   /* translate ordinary fd-backed VkImportMemoryResourceInfoMESA in place */
@@ -439,7 +479,7 @@
        res_info = (VkImportMemoryResourceInfoMESA *)prev_of_res_info->pNext;
        if (!vkr_get_fd_info_from_resource_info(ctx, res_info, &local_import_info)) {
           args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
-@@ -350,7 +402,7 @@
+@@ -350,7 +433,7 @@
      * and is otherwise left to fall through to a host that supports no fd handle
      * type at all.
      */
@@ -448,7 +488,7 @@
                                   ((property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ||
                                    might_export);
  
-@@ -398,7 +450,7 @@
+@@ -398,7 +481,7 @@
        alloc_info->pNext = &local_host_import;
        alloc_info->allocationSize = shm->size;
        valid_fd_types = 1 << VIRGL_RESOURCE_FD_SHM;
@@ -457,10 +497,12 @@
        /* An implementation can support dma_buf import along with opaque fd export/import.
         * If the client driver is using external memory and requesting dma_buf, without
         * dma_buf fd export support, we must use gbm bo import path instead of forcing
-@@ -485,6 +537,10 @@
+@@ -485,6 +568,12 @@
  
     struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
     if (!mem) {
++      if (lease_dmabuf)
++         vkr_log("Vulkan rejected guest RAM DMA-BUF import: %d", args->ret);
 +      if (host_ram_res) {
 +         vkr_log("Vulkan rejected guest RAM resource allocation: %d", args->ret);
 +         vkr_resource_unref(host_ram_res);
@@ -468,7 +510,7 @@
        if (local_import_info.fd >= 0)
           close(local_import_info.fd);
        if (gbm_bo)
-@@ -494,6 +550,7 @@
+@@ -494,6 +583,7 @@
     }
  
     mem->device = dev;
@@ -476,7 +518,17 @@
     mem->might_export = might_export;
     mem->property_flags = property_flags;
     mem->valid_fd_types = valid_fd_types;
-@@ -614,6 +671,8 @@
+@@ -582,7 +672,8 @@
+    if (args->ret != VK_SUCCESS)
+       return;
+ 
+-   args->pMemoryResourceProperties->memoryTypeBits = mem_fd_props.memoryTypeBits;
++   args->pMemoryResourceProperties->memoryTypeBits =
++      mem_fd_props.memoryTypeBits & vkr_client_memory_type_bits(dev->physical_device);
+ 
+    VkMemoryResourceAllocationSizePropertiesMESA *alloc_size_props =
+       vkr_find_struct(args->pMemoryResourceProperties->pNext,
+@@ -614,6 +705,8 @@
  void
  vkr_device_memory_release(struct vkr_device_memory *mem)
  {
@@ -857,3 +909,187 @@
  VIRGL_EXPORT int virgl_renderer_submit_cmd(void *buffer,
                                             int ctx_id,
                                             int ndw);
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -163,6 +163,80 @@
+       .pNext = &physical_dev->id_properties
+    };
+    vk->GetPhysicalDeviceProperties2(handle, &props2);
++}
++
++/* Keep the Vulkan types in their required property order. A trailing
++ * CPU-visible range can be replaced by CPU access to the existing GPU-only
++ * system-memory type because the Darwin client maps the lease itself.
++ */
++static void
++vkr_init_client_memory_types(struct vkr_physical_device *physical_dev)
++{
++   const VkPhysicalDeviceMemoryProperties *props = &physical_dev->memory_properties;
++   physical_dev->client_memory_type_count = props->memoryTypeCount;
++   physical_dev->client_shared_memory_type = -1;
++
++   const char *profile = getenv("VENUS_GPU_PROFILE");
++   if (!profile || strcmp(profile, "nvidia") ||
++       !physical_dev->EXT_external_memory_dma_buf)
++      return;
++
++   const VkMemoryPropertyFlags cpu_flags =
++      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++      VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++
++   uint32_t first_cpu = props->memoryTypeCount;
++   for (uint32_t i = 0; i < props->memoryTypeCount; ++i) {
++      if (props->memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
++         first_cpu = i;
++         break;
++      }
++   }
++   if (first_cpu == props->memoryTypeCount)
++      return;
++
++   const uint32_t heap = props->memoryTypes[first_cpu].heapIndex;
++   if (props->memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
++      return;
++
++   bool cached = false;
++   for (uint32_t i = first_cpu; i < props->memoryTypeCount; ++i) {
++      const VkMemoryType *type = &props->memoryTypes[i];
++      if (type->heapIndex != heap ||
++          !(type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
++         return;
++      cached |= (type->propertyFlags & cpu_flags) == cpu_flags;
++   }
++   if (!cached)
++      return;
++
++   /* Select the last flagless type. Earlier flagless types, if present,
++    * remain ahead of their strict superset in the Vulkan memory table.
++    */
++   for (uint32_t i = first_cpu; i > 0; --i) {
++      const VkMemoryType *type = &props->memoryTypes[i - 1];
++      if (type->propertyFlags)
++         continue;
++      if (type->heapIndex == heap) {
++         physical_dev->client_shared_memory_type = i - 1;
++         physical_dev->client_memory_type_count = first_cpu;
++      }
++      break;
++   }
++}
++
++static void
++vkr_expose_shared_pool_memory(const struct vkr_physical_device *physical_dev,
++                              VkPhysicalDeviceMemoryProperties *props)
++{
++   if (physical_dev->client_shared_memory_type < 0)
++      return;
++   props->memoryTypeCount = physical_dev->client_memory_type_count;
++   props->memoryTypes[physical_dev->client_shared_memory_type].propertyFlags =
++      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++      VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+ }
+ 
+ static void
+@@ -473,6 +547,7 @@
+          MIN2(physical_dev->properties.apiVersion, instance->api_version);
+       vkr_physical_device_init_extensions(physical_dev);
+       vkr_physical_device_init_memory_properties(physical_dev);
++      vkr_init_client_memory_types(physical_dev);
+       vkr_physical_device_init_id_properties(physical_dev);
+       vkr_physical_device_init_queue_family_properties(physical_dev);
+ 
+@@ -648,6 +723,7 @@
+    struct vkr_physical_device *physical_dev =
+       vkr_physical_device_from_handle(args->physicalDevice);
+    *args->pMemoryProperties = physical_dev->memory_properties;
++   vkr_expose_shared_pool_memory(physical_dev, args->pMemoryProperties);
+ }
+ 
+ static void
+@@ -754,6 +830,7 @@
+       vk->GetPhysicalDeviceMemoryProperties2(args->physicalDevice,
+                                              args->pMemoryProperties);
+    }
++   vkr_expose_shared_pool_memory(physical_dev, &args->pMemoryProperties->memoryProperties);
+ }
+ 
+ static void
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -32,6 +32,8 @@
+    bool EXT_external_memory_host;
+ 
+    VkPhysicalDeviceMemoryProperties memory_properties;
++   uint32_t client_memory_type_count;
++   int client_shared_memory_type;
+    VkPhysicalDeviceIDProperties id_properties;
+    bool is_dma_buf_fd_export_supported;
+    bool is_opaque_fd_export_supported;
+@@ -46,6 +48,13 @@
+ };
+ VKR_DEFINE_OBJECT_CAST(physical_device, VK_OBJECT_TYPE_PHYSICAL_DEVICE, VkPhysicalDevice)
+ 
++static inline uint32_t
++vkr_client_memory_type_bits(const struct vkr_physical_device *physical_dev)
++{
++   const uint32_t count = physical_dev->client_memory_type_count;
++   return count == 32 ? UINT32_MAX : (UINT32_C(1) << count) - 1;
++}
++
+ void
+ vkr_context_init_physical_device_dispatch(struct vkr_context *ctx);
+ 
+--- a/src/venus/vkr_buffer.c
++++ b/src/venus/vkr_buffer.c
+@@ -77,6 +77,7 @@
+ 
+    vn_replace_vkGetBufferMemoryRequirements_args_handle(args);
+    vk->GetBufferMemoryRequirements(args->device, args->buffer, args->pMemoryRequirements);
++   args->pMemoryRequirements->memoryTypeBits &= vkr_client_memory_type_bits(dev->physical_device);
+ }
+ 
+ static void
+@@ -89,6 +90,7 @@
+ 
+    vn_replace_vkGetBufferMemoryRequirements2_args_handle(args);
+    vk->GetBufferMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
++   args->pMemoryRequirements->memoryRequirements.memoryTypeBits &= vkr_client_memory_type_bits(dev->physical_device);
+ }
+ 
+ static void
+@@ -164,6 +166,7 @@
+    vn_replace_vkGetDeviceBufferMemoryRequirements_args_handle(args);
+    vk->GetDeviceBufferMemoryRequirements(args->device, args->pInfo,
+                                          args->pMemoryRequirements);
++   args->pMemoryRequirements->memoryRequirements.memoryTypeBits &= vkr_client_memory_type_bits(dev->physical_device);
+ }
+ 
+ void
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -113,6 +113,7 @@
+ 
+    vn_replace_vkGetImageMemoryRequirements_args_handle(args);
+    vk->GetImageMemoryRequirements(args->device, args->image, args->pMemoryRequirements);
++   args->pMemoryRequirements->memoryTypeBits &= vkr_client_memory_type_bits(dev->physical_device);
+ }
+ 
+ static void
+@@ -125,6 +126,7 @@
+ 
+    vn_replace_vkGetImageMemoryRequirements2_args_handle(args);
+    vk->GetImageMemoryRequirements2(args->device, args->pInfo, args->pMemoryRequirements);
++   args->pMemoryRequirements->memoryRequirements.memoryTypeBits &= vkr_client_memory_type_bits(dev->physical_device);
+ }
+ 
+ static void
+@@ -294,6 +296,7 @@
+    vn_replace_vkGetDeviceImageMemoryRequirements_args_handle(args);
+    vk->GetDeviceImageMemoryRequirements(args->device, args->pInfo,
+                                         args->pMemoryRequirements);
++   args->pMemoryRequirements->memoryRequirements.memoryTypeBits &= vkr_client_memory_type_bits(dev->physical_device);
+ }
+ 
+ static void
