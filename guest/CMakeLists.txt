@@ -5,16 +5,17 @@ if(NOT CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux"
   message(FATAL_ERROR "Build the guest in a native aarch64 Fedora Linux builder. See guest/README.md.")
 endif()
 
-set(VENUS_GUEST_GPU "none" CACHE STRING "Guest GPU driver (none, nvidia, nouveau)")
-set_property(CACHE VENUS_GUEST_GPU PROPERTY STRINGS none nvidia nouveau)
+set(VENUS_GUEST_GPU "none" CACHE STRING "Guest GPU profile (none, nvidia, amd, intel, multi, nouveau)")
+set_property(CACHE VENUS_GUEST_GPU PROPERTY STRINGS none nvidia amd intel multi nouveau)
+set(VENUS_GUEST_MESA_PREFIX "/usr" CACHE PATH "Linux prefix for hardware Vulkan ICD libraries and manifests")
 set(VENUS_GUEST_LINUX_SOURCE "" CACHE PATH "Local clean Linux Git checkout at v7.3.7 (optional)")
 set(VENUS_GUEST_LINUX_ARCHIVE "" CACHE FILEPATH "Local kernel.org Linux 7.3.7 .tar.xz (optional)")
 set(VENUS_GUEST_MODULE_KEY "" CACHE FILEPATH "Private RSA signing key and certificate in a combined PEM")
 set(VENUS_GUEST_NVIDIA_INSTALLER "" CACHE FILEPATH "Local NVIDIA-Linux-aarch64-620.85.02.run")
 set(VENUS_GUEST_NVIDIA_SHA256 "877d18c040c4a02246ef0a58df343dc606a3593adb9fc342bc49e6fd36f8bdf2")
 option(VENUS_GUEST_EXTERNAL_NVIDIA "Build the guest for first-launch NVIDIA driver provisioning" OFF)
-if(VENUS_GUEST_EXTERNAL_NVIDIA AND NOT VENUS_GUEST_GPU STREQUAL "nvidia")
-  message(FATAL_ERROR "VENUS_GUEST_EXTERNAL_NVIDIA requires the NVIDIA guest profile.")
+if(VENUS_GUEST_EXTERNAL_NVIDIA AND NOT VENUS_GUEST_GPU MATCHES "^(nvidia|multi)$")
+  message(FATAL_ERROR "VENUS_GUEST_EXTERNAL_NVIDIA requires the nvidia or multi guest profile.")
 endif()
 option(VENUS_GUEST_DOWNLOAD_NVIDIA "Download the pinned NVIDIA installer" OFF)
 set(VENUS_GUEST_SOURCE_DATE_EPOCH "1793966400" CACHE STRING "Unix timestamp used for guest builds")
@@ -26,8 +27,8 @@ if(NOT guest_processors)
 endif()
 set(VENUS_GUEST_JOBS "${guest_processors}" CACHE STRING "Parallel Linux kernel build jobs")
 
-if(NOT VENUS_GUEST_GPU MATCHES "^(none|nvidia|nouveau)$")
-  message(FATAL_ERROR "VENUS_GUEST_GPU must be none, nvidia or nouveau. See guest/README.md for Nova status.")
+if(NOT VENUS_GUEST_GPU MATCHES "^(none|nvidia|amd|intel|multi|nouveau)$")
+  message(FATAL_ERROR "VENUS_GUEST_GPU must be none, nvidia, amd, intel, multi or nouveau.")
 endif()
 foreach(value VENUS_GUEST_JOBS VENUS_GUEST_SOURCE_DATE_EPOCH VENUS_GUEST_VRAM_SIZE_MIB)
   if(NOT "${${value}}" MATCHES "^[1-9][0-9]*$")
@@ -40,7 +41,7 @@ foreach(path VENUS_GUEST_LINUX_SOURCE VENUS_GUEST_LINUX_ARCHIVE VENUS_GUEST_MODU
   endif()
 endforeach()
 
-if(VENUS_GUEST_GPU STREQUAL "nvidia")
+if(VENUS_GUEST_GPU MATCHES "^(nvidia|multi)$")
   if(VENUS_GUEST_NVIDIA_INSTALLER AND VENUS_GUEST_DOWNLOAD_NVIDIA)
     message(FATAL_ERROR "Choose a local NVIDIA installer or enable VENUS_GUEST_DOWNLOAD_NVIDIA.")
   endif()
@@ -48,7 +49,7 @@ if(VENUS_GUEST_GPU STREQUAL "nvidia")
     message(FATAL_ERROR "Set VENUS_GUEST_NVIDIA_INSTALLER or enable VENUS_GUEST_DOWNLOAD_NVIDIA.")
   endif()
 elseif(VENUS_GUEST_NVIDIA_INSTALLER OR VENUS_GUEST_DOWNLOAD_NVIDIA)
-  message(FATAL_ERROR "NVIDIA installer inputs require VENUS_GUEST_GPU=nvidia.")
+  message(FATAL_ERROR "NVIDIA installer inputs require the nvidia or multi guest profile.")
 endif()
 
 find_package(Threads REQUIRED)
@@ -121,14 +122,19 @@ else()
   set(linux_download GIT_REPOSITORY "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git"
     GIT_TAG "${kernel_commit}" GIT_PROGRESS TRUE UPDATE_DISCONNECTED TRUE)
 endif()
+set(linux_pm_patch "${PROJECT_SOURCE_DIR}/patches/linux/venus-drm-pm.patch")
 ExternalProject_Add(venus-linux-source
   ${linux_download}
   SOURCE_DIR "${linux_source}"
+  PATCH_COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=<SOURCE_DIR>" "-DGIT=${GIT_EXECUTABLE}"
+    "-DPATCH_FILES=${linux_pm_patch}" -P "${PROJECT_SOURCE_DIR}/cmake/ApplyPatches.cmake"
   CONFIGURE_COMMAND "" BUILD_COMMAND "" INSTALL_COMMAND "" EXCLUDE_FROM_ALL TRUE)
-set(linux_stamp "${guest_build}/venus-linux-source-prefix/src/venus-linux-source-stamp/venus-linux-source-download")
+set(linux_stamp "${guest_build}/venus-linux-source-prefix/src/venus-linux-source-stamp/venus-linux-source-patch")
+ExternalProject_Add_StepDependencies(venus-linux-source patch "${linux_pm_patch}"
+  "${PROJECT_SOURCE_DIR}/cmake/ApplyPatches.cmake")
 
 set(nvidia_archive "")
-if(VENUS_GUEST_GPU STREQUAL "nvidia")
+if(VENUS_GUEST_GPU MATCHES "^(nvidia|multi)$")
   set(nvidia_base_url "https://download.nvidia.com/XFree86/Linux-aarch64/620.85.02")
   set(nvidia_license_sha256 "c692fb14ad4f499c6aee1b9e144e6905148c420e6225b17cb2937366c1e507ad")
   set(nvidia_license "${guest_build}/NVIDIA-620.85.02-license.txt")
@@ -170,6 +176,7 @@ add_custom_command(
           "${VENUS_GUEST_MODULE_KEY}" "${nvidia_archive}" "${VENUS_GUEST_NVIDIA_SHA256}"
   DEPENDS venus-linux-source "${linux_stamp}" ${nvidia_archive} "${guest_build}/guest-inputs"
           "${guest_dir}/kernel/linux-7.3.3.config" "${guest_dir}/cmake/build-kernel.sh"
+          "${guest_dir}/cmake/gpu-profiles.sh"
           ${kernel_module_inputs} ${VENUS_GUEST_MODULE_KEY}
   USES_TERMINAL VERBATIM)
 add_custom_target(venus-guest-kernel DEPENDS "${guest_kernel_stamp}")
@@ -180,7 +187,19 @@ if(VENUS_GUEST_EXTERNAL_NVIDIA)
 endif()
 set(guest_files "${guest_artifacts}/Image" "${guest_artifacts}/guest.initrd"
                 "${guest_artifacts}/venus-root.qcow2" "${guest_artifacts}/vram.qcow2"
-                "${guest_artifacts}/SHA256SUMS" "${guest_artifacts}/builder-rpms.txt" ${driver_manifest})
+                "${guest_artifacts}/gpu-profiles" "${guest_artifacts}/SHA256SUMS" "${guest_artifacts}/builder-rpms.txt" ${driver_manifest})
+if(VENUS_GUEST_GPU MATCHES "^(amd|intel|multi)$")
+  set(gpu_notices "${guest_artifacts}/guest-gpu-notices")
+  list(APPEND guest_files "${gpu_notices}/linux-firmware-whence/WHENCE"
+                         "${gpu_notices}/linux-firmware-whence/LICENSE")
+  if(VENUS_GUEST_GPU MATCHES "^(amd|multi)$")
+    list(APPEND guest_files "${gpu_notices}/amd-gpu-firmware/LICENSE.amdgpu")
+  endif()
+  if(VENUS_GUEST_GPU MATCHES "^(intel|multi)$")
+    list(APPEND guest_files "${gpu_notices}/intel-gpu-firmware/LICENSE.xe"
+                           "${gpu_notices}/intel-gpu-firmware/LICENSE.i915")
+  endif()
+endif()
 file(GLOB guest_runtime_inputs CONFIGURE_DEPENDS LIST_DIRECTORIES false "${guest_runtime}/*")
 add_custom_command(
   OUTPUT ${guest_files}
@@ -191,9 +210,9 @@ add_custom_command(
           "$<TARGET_FILE:venus-guest-renderer>" "${virgl_lib}" "${virgl_server}"
           "$<TARGET_FILE:venus-guest-bridge>" "$<TARGET_FILE:venus-guest-power>"
           "$<TARGET_FILE:venus-guest-bootstrap>" "$<TARGET_FILE:venus-guest-poweroff>"
-          "${VENUS_GUEST_EXTERNAL_NVIDIA}"
+          "${VENUS_GUEST_EXTERNAL_NVIDIA}" "${VENUS_GUEST_MESA_PREFIX}"
   DEPENDS "${guest_kernel_stamp}" "${virgl_lib}" "${virgl_server}" "${guest_build}/guest-inputs"
           venus-guest-renderer venus-guest-bridge venus-guest-power venus-guest-bootstrap venus-guest-poweroff
-          "${guest_dir}/cmake/build-images.sh" "${guest_dir}/cmake/label-ext4.py" ${guest_runtime_inputs}
+          "${guest_dir}/cmake/build-images.sh" "${guest_dir}/cmake/gpu-profiles.sh" "${guest_dir}/cmake/label-ext4.py" ${guest_runtime_inputs}
   USES_TERMINAL VERBATIM)
 add_custom_target(venus-guest ALL DEPENDS ${guest_files})

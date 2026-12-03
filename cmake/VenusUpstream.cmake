@@ -3,10 +3,12 @@
 include(ExternalProject)
 find_package(Git REQUIRED)
 set(VENUS_VIRGL_SOURCE_DIR "${CMAKE_BINARY_DIR}/upstream/virglrenderer")
+set(VENUS_GUEST_VIRGL_REPOSITORY "https://github.com/utmapp/virglrenderer.git"
+    CACHE STRING "Git repository or local bundle containing the pinned virglrenderer commit")
 set(_virgl_patch "${PROJECT_SOURCE_DIR}/patches/virglrenderer/venus-guest.patch")
 ExternalProject_Add(venus-virgl-source
     EXCLUDE_FROM_ALL TRUE
-    GIT_REPOSITORY https://github.com/utmapp/virglrenderer.git
+    GIT_REPOSITORY "${VENUS_GUEST_VIRGL_REPOSITORY}"
     GIT_TAG dd0652b13e589c4c124ea79123a3adcd85173f4f
     UPDATE_DISCONNECTED TRUE
     GIT_SUBMODULES ""

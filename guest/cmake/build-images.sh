@@ -3,7 +3,10 @@
 set -euo pipefail
 source_dir=$1 build=$2 output=$3 gpu=$4 vram_mib=$5 qemu_img=$6 python=$7
 renderer=$8 virgl_lib=$9 virgl_server=${10} pm_bridge=${11} gpu_power=${12}
-bootstrap=${13} poweroff=${14} external_nvidia=${15:-OFF}
+bootstrap=${13} poweroff=${14} external_nvidia=${15:-OFF} mesa_prefix=${16:-/usr}
+source "$source_dir/cmake/gpu-profiles.sh"
+mapfile -t profiles < <(guest_gpu_profiles "$gpu")
+(("${#profiles[@]}"))
 export LC_ALL=C TZ=UTC
 export E2FSPROGS_FAKE_TIME=$SOURCE_DATE_EPOCH
 unset LD_LIBRARY_PATH
@@ -65,7 +68,11 @@ add_elf() {
                 return 1
                 ;;
         esac
-        add_file "$dependency" "$dependency"
+        if [[ $mesa_prefix != /usr && $dependency == "$mesa_prefix/"* ]]; then
+            add_file "$dependency" "/usr/lib64/${dependency##*/}"
+        else
+            add_file "$dependency" "$dependency"
+        fi
     done < <(awk '/=> \// {print $3} /^[[:space:]]*\// {print $1}' <<< "$linked")
 }
 
@@ -99,11 +106,12 @@ install -m 0755 "$source_dir/runtime/microvm-init.sh" "$runtime/init"
 install -m 0644 "$policy" "$runtime/etc/venus-policy"
 install -m 0644 "$source_dir/runtime/microvm-device-contexts" "$runtime/etc/venus-device-contexts"
 install -m 0644 "$build/guest-modules/"* "$runtime/usr/lib/venus/modules/"
-printf '%s\n' "$gpu" > "$runtime/etc/venus-gpu"
+printf '%s\n' "${profiles[@]}" > "$result/gpu-profiles"
+install -m 0644 "$result/gpu-profiles" "$runtime/etc/venus-gpu"
 printf 'root:x:0:0:root:/root:/bin/bash\nvenus:x:1000:1000:Venus:/run/venus:/bin/bash\n' > "$runtime/etc/passwd"
 printf 'root:x:0:\nvenus:x:1000:\n' > "$runtime/etc/group"
 
-if [[ $gpu == nvidia ]]; then
+if [[ $gpu == nvidia || $gpu == multi ]]; then
     version=620.85.02
     ln -sfn "libcuda.so.$version" "$nvidia/libcuda.so.1"
     export LD_LIBRARY_PATH=$nvidia
@@ -214,6 +222,115 @@ elif [[ $gpu == nouveau ]]; then
     fi
 fi
 
+stage_mesa_icd() {
+    local name=$1 manifest library suffix
+    local -a icds=("$mesa_prefix/share/vulkan/icd.d/"${name}_icd*.json)
+    if [[ ${#icds[@]} != 1 || ! -f ${icds[0]} ]]; then
+        printf 'Missing %s ICD under %s/share/vulkan/icd.d\n' "$name" "$mesa_prefix" >&2
+        return 1
+    fi
+    manifest=${icds[0]}
+    library=$("$python" -c 'import json, sys; print(json.load(open(sys.argv[1]))["ICD"]["library_path"])' "$manifest")
+    case $library in
+        /usr/*) library="$mesa_prefix/${library#/usr/}" ;;
+        /*) ;;
+        */*) library="$(dirname "$manifest")/$library" ;;
+        *) library="$mesa_prefix/lib64/$library" ;;
+    esac
+    suffix=${library##*/}
+    add_elf "$library" "/usr/lib64/$suffix"
+    "$python" - "$manifest" "$suffix" > "$runtime/etc/vulkan/icd.d/${name}_icd.json" <<'PYICD'
+import json, sys
+with open(sys.argv[1]) as source:
+    manifest = json.load(source)
+manifest["ICD"]["library_path"] = "/usr/lib64/" + sys.argv[2]
+json.dump(manifest, sys.stdout, indent=2)
+PYICD
+    chroot "$runtime" /lib/ld-linux-aarch64.so.1 --list "/usr/lib64/$suffix"
+}
+
+stage_firmware_directory() {
+    local domain=$1
+    install -d "$runtime/usr/lib/firmware"
+    # Preserve Fedora's original compressed blobs and same-directory aliases.
+    cp -a "/usr/lib/firmware/$domain" "$runtime/usr/lib/firmware/"
+}
+
+stage_firmware_notices() {
+    local package=$1 notice
+    shift
+    local destination="$result/guest-gpu-notices/$package"
+    install -d "$destination"
+    for notice in "$@"; do
+        install -m 0644 "/usr/share/licenses/$package/$notice" "$destination/"
+    done
+    rpm -q --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}\n%{SOURCERPM}\n' "$package" > "$destination/source-rpm.txt"
+}
+
+if [[ $gpu == amd || $gpu == multi ]]; then
+    stage_mesa_icd radeon
+    for config in "$mesa_prefix/share/drirc.d/"*radv*.conf; do
+        [[ ! -f $config ]] || add_file "$config" "/usr/share/drirc.d/${config##*/}"
+    done
+    # amdgpu synthesizes some firmware names from IP versions at runtime.
+    stage_firmware_directory amdgpu
+    stage_firmware_notices amd-gpu-firmware LICENSE.amdgpu
+fi
+if [[ $gpu == intel || $gpu == multi ]]; then
+    stage_mesa_icd intel
+    for config in "$mesa_prefix/share/drirc.d/"*anv*.conf; do
+        [[ ! -f $config ]] || add_file "$config" "/usr/share/drirc.d/${config##*/}"
+    done
+    stage_firmware_directory xe
+    # Xe shares display firmware with i915. Retain the names requested by Xe,
+    # including DMC compatibility names and symlinks in Fedora's firmware.
+    while IFS= read -r firmware; do
+        [[ $firmware == i915/* ]] || continue
+        for suffix in '' .zst .xz; do
+            source="/usr/lib/firmware/$firmware$suffix"
+            if [[ -f $source ]]; then
+                add_file "$source" "/usr/lib/firmware/$firmware$suffix"
+                break
+            fi
+        done
+    done < <(modinfo -F firmware "$build/guest-modules/xe.ko" | sort -u)
+    stage_firmware_notices intel-gpu-firmware LICENSE.xe LICENSE.i915
+fi
+if [[ -d $result/guest-gpu-notices ]]; then
+    mesa_defaults="$mesa_prefix/share/drirc.d/00-mesa-defaults.conf"
+    if [[ -f $mesa_defaults ]]; then
+        add_file "$mesa_defaults" /usr/share/drirc.d/00-mesa-defaults.conf
+    fi
+    # Resolve firmware aliases within the staged image, including those
+    # that cross from Xe to the i915 display firmware directory.
+    "$python" - "$runtime/usr/lib/firmware" <<'PYFIRMWARE'
+import shutil
+import sys
+from pathlib import Path
+
+stage = Path(sys.argv[1])
+system = Path("/usr/lib/firmware").resolve()
+for alias in sorted(stage.rglob("*")):
+    if not alias.is_symlink():
+        continue
+    source = system / alias.relative_to(stage)
+    target = source.resolve(strict=True)
+    relative = target.relative_to(system)
+    destination = stage / relative
+    if not destination.exists():
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(target, destination)
+    alias.unlink()
+    alias.symlink_to(Path("../" * (len(alias.relative_to(stage).parts) - 1)) / relative)
+PYFIRMWARE
+    stage_firmware_notices linux-firmware-whence LICENSE WHENCE
+    mesa_notices="$mesa_prefix/share/licenses/mesa"
+    if [[ $mesa_prefix == /usr && ! -d $mesa_notices ]]; then
+        mesa_notices=/usr/share/licenses/mesa-vulkan-drivers
+    fi
+    cp -a "$mesa_notices" "$result/guest-gpu-notices/Mesa"
+fi
+
 image_tree=$early
 make_usrmerge
 mkdir -p "$early"/{dev,proc,sys}
@@ -266,9 +383,12 @@ install -m 0644 "$build/kbuild/arch/arm64/boot/Image" "$result/Image"
 rpm -qa --qf '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n' | sort > "$result/builder-rpms.txt"
 (
     cd "$result"
-    files=(Image guest.initrd venus-root.qcow2 vram.qcow2 builder-rpms.txt)
+    files=(Image guest.initrd venus-root.qcow2 vram.qcow2 gpu-profiles builder-rpms.txt)
     if [[ $external_nvidia == ON ]]; then
         files+=(nvidia-driver.json nvidia-driver-license.txt)
+    fi
+    if [[ -d guest-gpu-notices ]]; then
+        while IFS= read -r notice; do files+=("$notice"); done < <(find guest-gpu-notices -type f | sort)
     fi
     sha256sum "${files[@]}" > SHA256SUMS
 )
@@ -276,4 +396,5 @@ mkdir -p "$output"
 if [[ $external_nvidia != ON ]]; then
     rm -f -- "$output/nvidia-driver.json" "$output/nvidia-driver-license.txt"
 fi
+rm -rf -- "$output/guest-gpu-notices"
 mv -f -- "$result/"* "$output/"

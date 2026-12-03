@@ -3,6 +3,9 @@
 set -euo pipefail
 source_dir=$1 build=$2 make=$3 gcc=$4 jobs=$5 gpu=$6 linux=$7
 signing_key=$8 nvidia_archive=$9 nvidia_sha256=${10}
+source "$source_dir/cmake/gpu-profiles.sh"
+mapfile -t profiles < <(guest_gpu_profiles "$gpu")
+(("${#profiles[@]}"))
 export LC_ALL=C TZ=UTC ARCH=arm64
 export KBUILD_BUILD_USER=venus KBUILD_BUILD_HOST=builder KBUILD_BUILD_VERSION=1
 export KBUILD_BUILD_TIMESTAMP
@@ -64,10 +67,20 @@ for feature in ARM64_4K_PAGES CONTIG_ALLOC NUMA BLK_DEV_INITRD RD_ZSTD DEVTMPFS 
         exit 1
     fi
 done
-if [[ $gpu == nouveau ]] && ! grep -qx 'CONFIG_DRM_NOUVEAU=m' "$out/.config"; then
-    echo 'Nouveau kernel configuration did not resolve to a module' >&2
-    exit 1
-fi
+targets=()
+for profile in "${profiles[@]}"; do
+    case $profile in
+        nvidia) targets+=(nvidia_drm) ;;
+        amd) targets+=(amdgpu); feature=DRM_AMDGPU ;;
+        intel) targets+=(xe); feature=DRM_XE ;;
+        nouveau) targets+=(nouveau); feature=DRM_NOUVEAU ;;
+        none) continue ;;
+    esac
+    if [[ $profile != nvidia ]] && ! grep -qx "CONFIG_$feature=m" "$out/.config"; then
+        printf 'Required guest driver CONFIG_%s did not resolve to a module\n' "$feature" >&2
+        exit 1
+    fi
+done
 "${kbuild[@]}" Image modules
 "${kbuild[@]}" "M=$module_source" modules
 
@@ -91,7 +104,7 @@ for name in apple_dma venus_ivshmem rv_guest_pool; do
     sign_module "$module_stage/$name.ko"
 done
 
-if [[ $gpu == nvidia ]]; then
+if [[ $gpu == nvidia || $gpu == multi ]]; then
     # The runfile comes from the explicit local/download license flow. Build
     # the open kernel modules included in the matching NVIDIA release.
     actual_sha256=$(sha256sum "$nvidia_archive" | cut -d' ' -f1)
@@ -103,31 +116,33 @@ if [[ $gpu == nvidia ]]; then
         install -m 0644 "$nvidia/kernel-open/$name.ko" "$module_root/extra/"
         sign_module "$module_root/extra/$name.ko"
     done
-    target=nvidia_drm
-elif [[ $gpu == nouveau ]]; then
-    target=nouveau
 fi
 
-if [[ $gpu != none ]]; then
+if (("${#targets[@]}")); then
     # Resolve the same kernel release's DRM dependency closure. Only the
     # selected GPU driver and its dependencies are copied into the image.
     while IFS= read -r object; do
         file=${object%.o}.ko
         mkdir -p "$module_root/kernel/$(dirname "$file")"
         ln "$out/$file" "$module_root/kernel/$file"
-    done < "$out/modules.order"
+        printf 'kernel/%s\n' "$file"
+    done < "$out/modules.order" > "$module_root/modules.order"
     depmod -b "$full_module_stage" "$release"
-    dependencies=$(modprobe -C /dev/null -d "$full_module_stage" -S "$release" --show-depends "$target")
-    while read -r kind file rest; do
-        [[ $kind == insmod ]] || continue
-        name=${file##*/}
-        install -m 0644 "$file" "$module_stage/$name"
-        if [[ $file != "$module_root/extra/"* ]]; then
-            sign_module "$module_stage/$name"
-        fi
-        printf '%s\n' "$name" >> "$module_stage/gpu-load-list"
-    done <<< "$dependencies"
-    test -s "$module_stage/gpu-load-list"
+    for target in "${targets[@]}"; do
+        dependencies=$(modprobe -C /dev/null -d "$full_module_stage" -S "$release" --show-depends "$target")
+        while read -r kind file rest; do
+            [[ $kind == insmod ]] || continue
+            name=${file##*/}
+            if [[ ! -f $module_stage/$name ]]; then
+                install -m 0644 "$file" "$module_stage/$name"
+                if [[ $file != "$module_root/extra/"* ]]; then
+                    sign_module "$module_stage/$name"
+                fi
+            fi
+            printf '%s\n' "$name"
+        done <<< "$dependencies" > "$module_stage/gpu-load-list.$target"
+        test -s "$module_stage/gpu-load-list.$target"
+    done
 fi
 
 touch "$build/kernel-ready"

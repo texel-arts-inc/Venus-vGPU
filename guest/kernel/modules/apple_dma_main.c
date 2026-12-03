@@ -32,6 +32,7 @@
 #include <linux/hash.h>
 
 #include "apple_dma_trace.h"
+#include "venus_drm_pm.h"
 #include "quirks/dczid_patch.h"
 #include "quirks/tso_patch.h"
 #include "quirks/uvm_page_patch.h"
@@ -205,6 +206,7 @@ struct apple_dma_dev {
 	spinlock_t maps_lock;
 	struct list_head maps;
 	struct pci_dev *managed_pdev;
+	struct venus_drm_pm *drm_pm;
 	const struct dma_map_ops *orig_dma_ops;
 	u16 managed_bdf;
 	u32 max_entries;
@@ -1541,6 +1543,12 @@ static int apple_dma_probe(struct pci_dev *pdev,
 		}
 	}
 
+	ad->drm_pm = venus_drm_pm_register(ad->managed_pdev);
+	if (IS_ERR(ad->drm_pm)) {
+		ret = PTR_ERR(ad->drm_pm);
+		goto err_release;
+	}
+
 	/* Add to instance list and mark ready */
 	mutex_lock(&instances_lock);
 	list_add_tail(&ad->instance_node, &apple_dma_instances);
@@ -1571,6 +1579,7 @@ static void apple_dma_remove(struct pci_dev *pdev)
 	if (!ad)
 		return;
 
+	venus_drm_pm_unregister(ad->drm_pm);
 	ad->ready = false;
 	apple_dma_remove_instance(ad);
 	apple_dma_release_resources(pdev, ad);

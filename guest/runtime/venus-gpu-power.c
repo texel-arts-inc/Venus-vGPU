@@ -30,31 +30,38 @@ static bool video_memory_save_enabled(void)
 
 int main(int argc, char **argv)
 {
-    if (argc != 2 || (strcmp(argv[1], "suspend") && strcmp(argv[1], "resume"))) {
-        fputs("Usage: venus-gpu-power suspend|resume\n", stderr);
+    if ((argc != 2 && argc != 3) ||
+        (strcmp(argv[1], "suspend") && strcmp(argv[1], "resume")) ||
+        (argc == 3 && strcmp(argv[2], "nvidia") && strcmp(argv[2], "amd") &&
+         strcmp(argv[2], "intel"))) {
+        fputs("Usage: venus-gpu-power suspend|resume [nvidia|amd|intel]\n", stderr);
         return 2;
     }
-    if (strcmp(argv[1], "suspend") == 0 && !video_memory_save_enabled()) {
+    const char *profile = argc == 3 ? argv[2] : "nvidia";
+    bool nvidia = strcmp(profile, "nvidia") == 0;
+    if (nvidia && strcmp(argv[1], "suspend") == 0 && !video_memory_save_enabled()) {
         fputs("NVIDIA must use explicit power control and preserve all video memory\n", stderr);
         return 1;
     }
 
-    int fd = open("/proc/driver/nvidia/suspend", O_WRONLY | O_CLOEXEC);
+    const char *control = nvidia ? "/proc/driver/nvidia/suspend" :
+                                   "/proc/driver/venus_gpu_power";
+    int fd = open(control, O_WRONLY | O_CLOEXEC);
     if (fd < 0) {
-        perror("open NVIDIA power control");
+        perror(control);
         return 1;
     }
     size_t size = strlen(argv[1]);
     ssize_t written = write(fd, argv[1], size);
     if (written < 0) {
-        perror("NVIDIA power transition");
+        perror("Venus GPU power transition");
     } else if ((size_t)written != size) {
-        fputs("Incomplete NVIDIA power transition\n", stderr);
+        fputs("Incomplete Venus GPU power transition\n", stderr);
     }
     close(fd);
     if (written < 0 || (size_t)written != size) {
         return 1;
     }
-    printf("NVIDIA power transition completed: %s\n", argv[1]);
+    printf("Venus %s power transition completed: %s\n", profile, argv[1]);
     return 0;
 }

@@ -1,0 +1,196 @@
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+@@ -3031,6 +3031,52 @@
+ 	.runtime_idle = amdgpu_pmops_runtime_idle,
+ };
+
++#ifdef CONFIG_PM_SLEEP
++/*
++ * Venus parks the device with system-sleep semantics while the rest of
++ * the guest stays awake to relay the host's power handshake. The host
++ * owns the real PCI power transition, as with the s2idle noirq path.
++ */
++int amdgpu_venus_pm(struct pci_dev *pdev, bool suspend, bool *started);
++int amdgpu_venus_pm(struct pci_dev *pdev, bool suspend, bool *started)
++{
++	struct device *dev = &pdev->dev;
++	struct drm_device *drm = dev_get_drvdata(dev);
++	struct amdgpu_device *adev;
++	int ret;
++
++	if (!dev->driver || dev->driver->pm != &amdgpu_pm_ops || !drm)
++		return -ENODEV;
++	adev = drm_to_adev(drm);
++	if ((adev->flags & AMD_IS_APU) || amdgpu_sriov_vf(adev) ||
++	    drm->switch_power_state == DRM_SWITCH_POWER_OFF)
++		return -EOPNOTSUPP;
++
++	if (!suspend) {
++		ret = amdgpu_pmops_resume(dev);
++		amdgpu_pmops_complete(dev);
++		return ret;
++	}
++
++	if (!amdgpu_acpi_is_s3_active(adev))
++		return -EOPNOTSUPP;
++
++	ret = amdgpu_pmops_prepare(dev);
++	if (ret) {
++		if (ret < 0)
++			amdgpu_pmops_complete(dev);
++		return ret < 0 ? ret : -EBUSY;
++	}
++
++	*started = true;
++	ret = amdgpu_pmops_suspend(dev);
++	if (ret)
++		amdgpu_pmops_complete(dev);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(amdgpu_venus_pm);
++#endif
++
+ static int amdgpu_flush(struct file *f, fl_owner_t id)
+ {
+ 	struct drm_file *file_priv = f->private_data;
+diff --git a/drivers/gpu/drm/xe/xe_pm.c b/drivers/gpu/drm/xe/xe_pm.c
+--- a/drivers/gpu/drm/xe/xe_pm.c
++++ b/drivers/gpu/drm/xe/xe_pm.c
+@@ -27,6 +27,7 @@
+ #include "xe_printk.h"
+ #include "xe_pxp.h"
+ #include "xe_sriov_vf_ccs.h"
++#include "xe_survivability_mode.h"
+ #include "xe_sysctrl.h"
+ #include "xe_trace.h"
+ #include "xe_vm.h"
+@@ -241,7 +242,7 @@
+
+ 	err = xe_pcode_ready(xe, true);
+ 	if (err)
+-		return err;
++		goto err;
+
+ 	for_each_tile(tile, xe, id)
+ 		xe_wa_apply_tile_workarounds(tile);
+@@ -428,50 +429,94 @@
+ 	mutex_unlock(&xe->rebind_resume_lock);
+ }
+
++static int xe_pm_prepare_vram(struct xe_device *xe)
++{
++	struct xe_validation_ctx ctx;
++	int evict, pinned;
++
++	xe_pm_block_begin_signalling();
++	(void)xe_validation_ctx_init(&ctx, &xe->val, NULL,
++				     (struct xe_val_flags) { .exclusive = true });
++	evict = xe_bo_evict_all_user(xe);
++	xe_validation_ctx_fini(&ctx);
++	if (evict)
++		drm_dbg(&xe->drm, "Notifier evict user failed (%d)\n", evict);
++
++	pinned = xe_bo_notifier_prepare_all_pinned(xe);
++	if (pinned)
++		drm_dbg(&xe->drm, "Notifier prepare pin failed (%d)\n", pinned);
++	xe_pm_block_end_signalling();
++
++	return evict ?: pinned;
++}
++
++static void xe_pm_finish_vram(struct xe_device *xe)
++{
++	complete_all(&xe->pm_block);
++	xe_pm_wake_rebind_workers(xe);
++	xe_bo_notifier_unprepare_all_pinned(xe);
++}
++
+ static int xe_pm_notifier_callback(struct notifier_block *nb,
+ 				   unsigned long action, void *data)
+ {
+ 	struct xe_device *xe = container_of(nb, struct xe_device, pm_notifier);
+-	int err = 0;
+
+ 	switch (action) {
+ 	case PM_HIBERNATION_PREPARE:
+ 	case PM_SUSPEND_PREPARE:
+-	{
+-		struct xe_validation_ctx ctx;
+-
+ 		reinit_completion(&xe->pm_block);
+-		xe_pm_block_begin_signalling();
++		/* Keep clocks available until the post-transition notification. */
+ 		xe_pm_runtime_get(xe);
+-		(void)xe_validation_ctx_init(&ctx, &xe->val, NULL,
+-					     (struct xe_val_flags) {.exclusive = true});
+-		err = xe_bo_evict_all_user(xe);
+-		xe_validation_ctx_fini(&ctx);
+-		if (err)
+-			drm_dbg(&xe->drm, "Notifier evict user failed (%d)\n", err);
+-
+-		err = xe_bo_notifier_prepare_all_pinned(xe);
+-		if (err)
+-			drm_dbg(&xe->drm, "Notifier prepare pin failed (%d)\n", err);
+-		/*
+-		 * Keep the runtime pm reference until post hibernation / post suspend to
+-		 * avoid a runtime suspend interfering with evicted objects or backup
+-		 * allocations.
+-		 */
+-		xe_pm_block_end_signalling();
++		xe_pm_prepare_vram(xe);
+ 		break;
+-	}
+ 	case PM_POST_HIBERNATION:
+ 	case PM_POST_SUSPEND:
+-		complete_all(&xe->pm_block);
+-		xe_pm_wake_rebind_workers(xe);
+-		xe_bo_notifier_unprepare_all_pinned(xe);
++		xe_pm_finish_vram(xe);
+ 		xe_pm_runtime_put(xe);
+ 		break;
+ 	}
+
+ 	return NOTIFY_DONE;
+ }
++
++/*
++ * The Venus DMA companion holds a runtime PM reference and serializes
++ * this operation with driver unbind. Leave physical PCI power to the
++ * host and keep the guest's control transport alive.
++ */
++int xe_venus_pm(struct pci_dev *pdev, bool suspend, bool *started);
++int xe_venus_pm(struct pci_dev *pdev, bool suspend, bool *started)
++{
++	struct xe_device *xe = pdev_to_xe_device(pdev);
++	int ret;
++
++	if (!IS_DGFX(xe) || IS_SRIOV_VF(xe) || pci_num_vf(pdev) ||
++	    !xe_device_uc_enabled(xe) ||
++	    xe_survivability_mode_is_boot_enabled(xe))
++		return -EOPNOTSUPP;
++	if (xe_device_wedged(xe))
++		return -EIO;
++
++	if (!suspend) {
++		ret = xe_pm_resume(xe);
++		if (!ret)
++			xe_pm_finish_vram(xe);
++		return ret;
++	}
++
++	reinit_completion(&xe->pm_block);
++	ret = xe_pm_prepare_vram(xe);
++	if (ret) {
++		xe_pm_finish_vram(xe);
++		return ret;
++	}
++
++	*started = true;
++	return xe_pm_suspend(xe);
++}
++
++EXPORT_SYMBOL_GPL(xe_venus_pm);
+
+ /**
+  * xe_pm_init - Initialize Xe Power Management

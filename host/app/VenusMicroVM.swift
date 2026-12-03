@@ -11,6 +11,8 @@ final class VenusMicroVM: ObservableObject {
         let vendor: UInt32
         let device: String
         let busy: Bool
+        let supported: Bool
+        let needsNVIDIADownload: Bool
 
         var label: String {
             let company = switch vendor {
@@ -19,7 +21,8 @@ final class VenusMicroVM: ObservableObject {
             case 0x8086: "Intel"
             default: "PCI display controller"
             }
-            return "\(company) \(device.uppercased()) · \(id)"
+            let suffix = supported ? "" : " · driver unavailable"
+            return "\(company) \(device.uppercased()) · \(id)\(suffix)"
         }
     }
 
@@ -65,17 +68,20 @@ final class VenusMicroVM: ObservableObject {
             guard driverActive else { return }
             gpus = result?.split(separator: "\n").compactMap { line in
                 let fields = line.split(separator: "\t")
-                guard fields.count == 4, let vendor = UInt32(fields[1], radix: 16) else { return nil }
-                return GPU(id: String(fields[0]), vendor: vendor, device: String(fields[2]), busy: fields[3] == "busy")
+                guard fields.count == 5, let vendor = UInt32(fields[1], radix: 16) else { return nil }
+                return GPU(id: String(fields[0]), vendor: vendor, device: String(fields[2]), busy: fields[3] == "busy",
+                           supported: fields[4] != "unsupported", needsNVIDIADownload: fields[4] == "download")
             }.sorted { $0.id < $1.id } ?? []
         }
     }
 
-    func start(nvidiaOnly: Bool) {
+    func start(nvidiaReady: Bool) {
         guard driverActive, sessions.isEmpty, !disconnecting else { return }
-        let available = gpus.filter { !$0.busy && (!nvidiaOnly || $0.vendor == 0x10de) }
+        let available = gpus.filter { !$0.busy && $0.supported && (!$0.needsNVIDIADownload || nvidiaReady) }
         guard !available.isEmpty else {
-            status = "No compatible external GPU is available."
+            status = gpus.contains(where: { !$0.busy && $0.needsNVIDIADownload }) && !nvidiaReady
+                ? "Download the NVIDIA driver to start the NVIDIA GPU."
+                : "No compatible external GPU is available."
             return
         }
         for (slot, gpu) in available.prefix(4).enumerated() {

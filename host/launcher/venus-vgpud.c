@@ -147,8 +147,64 @@ static uint32_t pci_id(io_registry_entry_t pci, CFStringRef key)
     return result;
 }
 
+enum GPUProfile {
+    GPU_NVIDIA = 1 << 0,
+    GPU_AMD = 1 << 1,
+    GPU_INTEL = 1 << 2,
+    GPU_NOUVEAU = 1 << 3,
+};
+
+static const char *profile_name(enum GPUProfile profile)
+{
+    switch (profile) {
+    case GPU_NVIDIA: return "nvidia";
+    case GPU_AMD: return "amd";
+    case GPU_INTEL: return "intel";
+    case GPU_NOUVEAU: return "nouveau";
+    }
+    return NULL;
+}
+
+static unsigned guest_profiles(void)
+{
+    FILE *file = fopen(RESOURCES "/gpu-profiles", "r");
+    if (!file) {
+        // Older standalone images only advertised NVIDIA through the download manifest.
+        return errno == ENOENT ? GPU_NVIDIA : 0;
+    }
+    unsigned profiles = 0;
+    char name[32];
+    while (fgets(name, sizeof(name), file)) {
+        name[strcspn(name, "\n")] = '\0';
+        for (unsigned profile = GPU_NVIDIA; profile <= GPU_NOUVEAU; profile <<= 1) {
+            if (!strcmp(name, profile_name(profile))) {
+                profiles |= profile;
+                break;
+            }
+        }
+    }
+    fclose(file);
+    return profiles;
+}
+
+static enum GPUProfile choose_profile(unsigned profiles, uint32_t vendor)
+{
+    switch (vendor) {
+    case 0x1002: return profiles & GPU_AMD;
+    case 0x8086: return profiles & GPU_INTEL;
+    case 0x10de: return (profiles & GPU_NVIDIA) ? GPU_NVIDIA : profiles & GPU_NOUVEAU;
+    default: return 0;
+    }
+}
+
+static bool external_nvidia(enum GPUProfile profile)
+{
+    return profile == GPU_NVIDIA && access(RESOURCES "/nvidia-driver.json", F_OK) == 0;
+}
+
 static bool list_gpus(const unsigned *requested, struct GPU *selected)
 {
+    const unsigned profiles = selected ? 0 : guest_profiles();
     io_iterator_t services;
     if (IOServiceGetMatchingServices(kIOMainPortDefault,
           IOServiceNameMatching("VFIOUserPCIDriver"), &services) != KERN_SUCCESS) {
@@ -170,8 +226,10 @@ static bool list_gpus(const unsigned *requested, struct GPU *selected)
                 gpu.device = pci_id(pci, CFSTR("device-id"));
                 gpu.busy = has_user_client(service);
                 if (!selected) {
-                    printf("%02x:%02x.%x\t%04x\t%04x\t%s\n", gpu.bdf[0], gpu.bdf[1], gpu.bdf[2],
-                           gpu.vendor, gpu.device, gpu.busy ? "busy" : "idle");
+                    enum GPUProfile profile = choose_profile(profiles, gpu.vendor);
+                    printf("%02x:%02x.%x\t%04x\t%04x\t%s\t%s\n", gpu.bdf[0], gpu.bdf[1], gpu.bdf[2],
+                           gpu.vendor, gpu.device, gpu.busy ? "busy" : "idle",
+                           !profile ? "unsupported" : external_nvidia(profile) ? "download" : "ready");
                 } else if (!memcmp(requested, gpu.bdf, sizeof(gpu.bdf))) {
                     if (IORegistryEntryGetPath(pci, kIOServicePlane, gpu.registry_path) ==
                         KERN_SUCCESS && gpu.registry_path[0]) {
@@ -398,13 +456,15 @@ static void clean_runtime(struct Runtime *rt)
     rmdir(rt->dir);
 }
 
-static bool boot(struct Runtime *rt, const unsigned bdf[3])
+static bool boot(struct Runtime *rt, const struct GPU *selected, enum GPUProfile profile)
 {
+    const unsigned *bdf = selected->bdf;
+    const bool needs_scratch = profile == GPU_NVIDIA || profile == GPU_NOUVEAU;
     char helper[PATH_MAX], helpers[PATH_MAX], qemu_path[PATH_MAX];
     char image_tool[PATH_MAX], doorbell_server[PATH_MAX], qemu_data[PATH_MAX];
     char kernel[PATH_MAX], initrd[PATH_MAX], base[PATH_MAX], template[PATH_MAX];
     char root[PATH_MAX], root_drive[PATH_MAX + 64];
-    char manifest[PATH_MAX], archive[PATH_MAX], archive_link[PATH_MAX];
+    char archive[PATH_MAX], archive_link[PATH_MAX];
     char runtime_root[PATH_MAX], nvidia_drive[PATH_MAX + 64];
     char pool[128], dtb[128], scratch[128], link[128];
     uint32_t helper_size = sizeof(helper);
@@ -432,16 +492,13 @@ static bool boot(struct Runtime *rt, const unsigned bdf[3])
         !PATH_TO(dtb, rt->dir, "pool.dtb") ||
         !PATH_TO(scratch, rt->dir, "vram.qcow2") ||
         !PATH_TO(link, rt->dir, "pm-link.sock") ||
-        access(kernel, R_OK) || access(initrd, R_OK) || access(template, R_OK) || access(root, R_OK) ||
+        access(kernel, R_OK) || access(initrd, R_OK) || (needs_scratch && access(template, R_OK)) || access(root, R_OK) ||
         !prepare_ram(pool, base, dtb)) {
         fputs("Cannot prepare the bundled microVM kernel, guest or RAM.\n", stderr);
         return false;
     }
     const char *boot_root = root;
-    if (!PATH_TO(manifest, RESOURCES, "nvidia-driver.json")) {
-        return false;
-    }
-    bool provision_nvidia = access(manifest, F_OK) == 0;
+    const bool provision_nvidia = external_nvidia(profile);
     if (provision_nvidia) {
         struct stat info;
         if (!PATH_TO(archive, rt->appdir, "nvidia-driver.raw") ||
@@ -456,7 +513,7 @@ static bool boot(struct Runtime *rt, const unsigned bdf[3])
     }
     const char *backings[] = { template, root };
     const char *overlays[] = { scratch, boot_root };
-    for (int i = 0; i < (provision_nvidia ? 2 : 1); i++) {
+    for (int i = needs_scratch ? 0 : 1; i < (provision_nvidia ? 2 : 1); i++) {
         char *img[] = { image_tool, "create", "-q", "-f", "qcow2", "-F", "qcow2",
                         "-b", (char *)backings[i], (char *)overlays[i], NULL };
         int status;
@@ -482,7 +539,14 @@ static bool boot(struct Runtime *rt, const unsigned bdf[3])
     }
 
     char memory[240], drive[240], guest_chardev[240], host_chardev[240];
-    char serial[360], ivshmem[240], gpu[400], dma[240];
+    char serial[360], ivshmem[240], gpu[400], dma[240], cmdline[256];
+    snprintf(cmdline, sizeof(cmdline),
+             "console=ttyAMA0,115200n8 rdinit=/init enforcing=1 module.sig_enforce=1 "
+             "pci=hpmmiosize=32M,hpmmioprefsize=512M venus.gpu=%s", profile_name(profile));
+    if (profile == GPU_INTEL) {
+        const size_t length = strlen(cmdline);
+        snprintf(cmdline + length, sizeof(cmdline) - length, " venus.intel-device=%04x", selected->device);
+    }
     snprintf(memory, sizeof(memory), "memory-backend-file,id=pool,size=1536M,mem-path=%s,share=on", pool);
     snprintf(drive, sizeof(drive), "file=%s,if=none,id=vram,format=qcow2", scratch);
     snprintf(root_drive, sizeof(root_drive), "file=%s,if=none,id=venusroot,format=qcow2,readonly=%s",
@@ -499,26 +563,38 @@ static bool boot(struct Runtime *rt, const unsigned bdf[3])
              bdf[0], bdf[1], bdf[2], rt->pm_socket);
     snprintf(dma, sizeof(dma), "apple-dma-pci,bus=dmaport,addr=0,managed-bdf=256,x-apple-host-bus=%u,x-apple-host-device=%u,x-apple-host-function=%u",
              bdf[0], bdf[1], bdf[2]);
-    char *qemu[] = {
+    char *base_args[] = {
         qemu_path, "-L", qemu_data, "-nodefaults",
         "-machine", "virt,accel=hvf", "-cpu", "host", "-smp", "2", "-m", "3072",
         "-object", "memory-backend-ram,id=ram0,size=1536M", "-object", memory,
         "-numa", "node,nodeid=0,cpus=0-1,memdev=ram0", "-numa", "node,nodeid=1,memdev=pool",
         "-display", "none", "-monitor", "none", "-chardev", serial, "-serial", "chardev:console",
         "-kernel", kernel, "-initrd", initrd, "-dtb", dtb,
-        "-append", "console=ttyAMA0,115200n8 rdinit=/init enforcing=1 module.sig_enforce=1 pci=hpmmiosize=32M,hpmmioprefsize=512M",
-        "-drive", drive, "-device", "virtio-blk-pci,drive=vram,addr=0x8",
+        "-append", cmdline,
         "-device", "virtio-serial-pci,addr=0x9", "-chardev", guest_chardev, "-chardev", host_chardev,
         "-device", "virtserialport,chardev=venusport,name=" PM_PORT,
         "-device", "pcie-root-port,id=gpuport,bus=pcie.0,addr=0x3,slot=3,chassis=3,mem-reserve=32M,pref64-reserve=512M,bus-reserve=1",
         "-device", "pcie-root-port,id=dmaport,bus=pcie.0,addr=0x4,slot=4,chassis=4,mem-reserve=8M",
         "-chardev", ivshmem, "-device", "ivshmem-doorbell,chardev=ivshmem,vectors=1,ioeventfd=off,addr=0x5",
         "-device", gpu, "-device", dma,
-        "-drive", root_drive, "-device",
-        "virtio-blk-pci,drive=venusroot,addr=0xa",
-        provision_nvidia ? "-drive" : NULL, nvidia_drive, "-device",
-        "virtio-blk-pci,drive=nvidiaarchive,addr=0xb", NULL,
     };
+    char *scratch_args[] = { "-drive", drive, "-device", "virtio-blk-pci,drive=vram,addr=0x8" };
+    char *root_args[] = { "-drive", root_drive, "-device", "virtio-blk-pci,drive=venusroot,addr=0xa" };
+    char *nvidia_args[] = { "-drive", nvidia_drive, "-device", "virtio-blk-pci,drive=nvidiaarchive,addr=0xb" };
+    char *qemu[(sizeof(base_args) + sizeof(scratch_args) + sizeof(root_args) + sizeof(nvidia_args)) / sizeof(char *) + 1];
+    size_t bytes = sizeof(base_args);
+    memcpy(qemu, base_args, bytes);
+    if (needs_scratch) {
+        memcpy((char *)qemu + bytes, scratch_args, sizeof(scratch_args));
+        bytes += sizeof(scratch_args);
+    }
+    memcpy((char *)qemu + bytes, root_args, sizeof(root_args));
+    bytes += sizeof(root_args);
+    if (provision_nvidia) {
+        memcpy((char *)qemu + bytes, nvidia_args, sizeof(nvidia_args));
+        bytes += sizeof(nvidia_args);
+    }
+    qemu[bytes / sizeof(char *)] = NULL;
     rt->qemu = spawn(qemu[0], qemu, rt->qemu_log);
     return rt->qemu > 0;
 }
@@ -545,10 +621,9 @@ int main(int argc, char **argv)
         return 0;
     }
     unsigned slot = (unsigned)(argv[4][0] - '0');
-    char manifest[PATH_MAX];
-    if (!PATH_TO(manifest, RESOURCES, "nvidia-driver.json") ||
-        (access(manifest, F_OK) == 0 && gpu.vendor != 0x10de)) {
-        fputs("This guest image requires an NVIDIA GPU.\n", stderr);
+    const enum GPUProfile profile = choose_profile(guest_profiles(), gpu.vendor);
+    if (!profile) {
+        fputs("The installed Venus guest has no driver for this GPU vendor.\n", stderr);
         return 1;
     }
     struct passwd *user = getpwuid(geteuid());
@@ -595,7 +670,7 @@ int main(int argc, char **argv)
     unlink(rt.pointer);
     puts("Starting the Venus microVM…");
     bool ready = false;
-    if (boot(&rt, gpu.bdf)) {
+    if (boot(&rt, &gpu, profile)) {
         for (int i = 0; i < 900 && !stopping &&
              !exited(&rt.qemu) && !exited(&rt.server); i++) {
             if (ready_socket(rt.pm_socket) && guest_ready(rt.console_log)) {

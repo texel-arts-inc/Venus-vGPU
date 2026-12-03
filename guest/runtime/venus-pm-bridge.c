@@ -136,7 +136,7 @@ static bool renderer_request(const struct Renderer *renderer,
     }
 }
 
-static bool nvidia_power(bool suspending, bool microvm)
+static bool gpu_power(bool suspending, const char *profile)
 {
     char *systemd_args[] = {
         "systemctl", "start",
@@ -145,8 +145,9 @@ static bool nvidia_power(bool suspending, bool microvm)
         NULL,
     };
     char *direct_args[] = {
-        "venus-gpu-power", suspending ? "suspend" : "resume", NULL,
+        "venus-gpu-power", suspending ? "suspend" : "resume", (char *)profile, NULL,
     };
+    bool microvm = profile != NULL;
     const char *executable = microvm ? "/usr/libexec/venus-gpu-power" :
                                       "/usr/bin/systemctl";
     pid_t pid;
@@ -156,7 +157,7 @@ static bool nvidia_power(bool suspending, bool microvm)
     int error = posix_spawn(&pid, executable, NULL, NULL,
                             microvm ? direct_args : systemd_args, environ);
     if (error) {
-        fprintf(stderr, "Starting NVIDIA power service: %d\n", error);
+        fprintf(stderr, "Starting Venus GPU power service: %d\n", error);
         return false;
     }
     do {
@@ -168,9 +169,11 @@ static bool nvidia_power(bool suspending, bool microvm)
 int main(int argc, char **argv)
 {
     bool microvm = argc == 4 && strcmp(argv[1], "--microvm") == 0;
-    bool nouveau = microvm && strcmp(argv[3], "nouveau") == 0;
-    if (argc != 1 && (!microvm || (!nouveau && strcmp(argv[3], "nvidia")))) {
-        fputs("Usage: venus-pm-bridge [--microvm /dev/vportNpn nvidia|nouveau]\n", stderr);
+    const char *profile = microvm ? argv[3] : NULL;
+    if (argc != 1 && (!microvm ||
+        (strcmp(profile, "nvidia") && strcmp(profile, "amd") &&
+         strcmp(profile, "intel") && strcmp(profile, "nouveau")))) {
+        fputs("Usage: venus-pm-bridge [--microvm /dev/vportNpn nvidia|amd|intel|nouveau]\n", stderr);
         return 2;
     }
     struct Renderer renderer = { .fd = -1 };
@@ -197,24 +200,23 @@ int main(int argc, char **argv)
         }
         switch (request.opcode) {
         case VENUS_PM_PREPARE:
-            if (nouveau) {
-                /* Renderer quiescence alone does not save Nouveau VRAM. */
-                reply.opcode = VENUS_PM_FAILED;
-                reply.status = EOPNOTSUPP;
-                break;
-            }
             if (active || request.transition <= last_id) {
                 continue;
             }
             active = true;
             vm_cookie = request.cookie;
             last_id = request.transition;
+            if (profile && !strcmp(profile, "nouveau")) {
+                reply.opcode = VENUS_PM_FAILED;
+                reply.status = EOPNOTSUPP;
+                break;
+            }
             if (renderer_connect(&renderer, account->pw_uid)) {
                 renderer.prepare_sent = true;
                 if (renderer_request(&renderer, &request, VENUS_PM_DRAINED)) {
                     renderer.suspend_attempted = true;
                     renderer.resume_required = true;
-                    quiesced = nvidia_power(true, microvm);
+                    quiesced = gpu_power(true, profile);
                 }
             }
             reply.opcode = quiesced ? VENUS_PM_QUIESCED : VENUS_PM_FAILED;
@@ -228,7 +230,7 @@ int main(int argc, char **argv)
                 (request.opcode == VENUS_PM_RESUME && !quiesced)) {
                 continue;
             }
-            if (renderer.suspend_attempted && !nvidia_power(false, microvm)) {
+            if (renderer.suspend_attempted && !gpu_power(false, profile)) {
                 reply.opcode = VENUS_PM_FAILED;
                 reply.status = EIO;
                 break;

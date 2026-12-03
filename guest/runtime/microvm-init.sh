@@ -7,7 +7,16 @@ export HOME=/run/venus
 export XDG_CACHE_HOME=/run/venus/cache
 
 vram=/var/lib/venus-vram
-read -r gpu </etc/venus-gpu
+mapfile -t profiles </etc/venus-gpu
+gpu=${VENUS_GPU_PROFILE:-${profiles[0]}}
+supported=
+for profile in "${profiles[@]}"; do
+    [[ $profile != "$gpu" ]] || supported=1
+done
+if [[ ! $supported ]]; then
+    echo "Guest GPU profile is unavailable: $gpu"
+    exec /usr/lib/venus/poweroff
+fi
 
 shutdown() {
     trap - ERR
@@ -22,7 +31,7 @@ shutdown() {
     done
     case "$gpu" in
         nvidia) rmmod nvidia_drm nvidia_modeset nvidia 2>/dev/null || true ;;
-        nouveau) rmmod nouveau 2>/dev/null || true ;;
+        amd|intel|nouveau) rmmod "${target:-$gpu}" 2>/dev/null || true ;;
     esac
     if [[ ${vram_mounted:-} ]]; then
         umount "$vram" || echo "Failed to unmount Venus VRAM scratch"
@@ -52,13 +61,15 @@ setfiles /etc/venus-device-contexts "$HOME"
 # Linux uses the key compiled into the matching kernel Image.
 test "$(cat /sys/module/module/parameters/sig_enforce)" = Y
 
-for ((attempt = 0; attempt < 100; attempt++)); do
-    [[ -b /dev/vda ]] && break
-    sleep 0.1
-done
-mount -t ext4 -o nosuid,nodev,noexec /dev/vda "$vram"
-vram_mounted=1
-echo "Venus microVM mounted VRAM scratch"
+if [[ $gpu != amd && $gpu != intel ]]; then
+    for ((attempt = 0; attempt < 100; attempt++)); do
+        [[ -b /dev/vda ]] && break
+        sleep 0.1
+    done
+    mount -t ext4 -o nosuid,nodev,noexec /dev/vda "$vram"
+    vram_mounted=1
+    echo "Venus microVM mounted VRAM scratch"
+fi
 
 if [[ $gpu == none ]]; then
     echo 'VENUS MICROVM BOOTED enforcing=1 gpu=none'
@@ -85,17 +96,40 @@ test -c "$pm_port"
 setfiles /etc/venus-device-contexts "$pm_port"
 echo "Venus microVM found PM port $pm_port"
 
-# The DMA transport supports both guest driver profiles. Keep vendor-specific
-# kernel code patching disabled, as in the qualified NVIDIA image.
-insmod /usr/lib/venus/modules/apple_dma.ko enable_quirks=0
+# Enable the existing AMD BAR zeroing workaround only for AMD passthrough.
+# Retain the qualified NVIDIA DMA configuration and the common direct path.
+quirks=0
+[[ $gpu != amd ]] || quirks=1
+insmod /usr/lib/venus/modules/apple_dma.ko enable_quirks="$quirks"
+shopt -s nullglob
+dma_bindings=(/sys/bus/pci/drivers/apple_dma/????:??:??.?)
+shopt -u nullglob
+if [[ ${#dma_bindings[@]} != 1 ]]; then
+    echo "The Apple DMA companion did not bind. Refusing to start a GPU without its DMA mapping."
+    startup_failed
+fi
 insmod /usr/lib/venus/modules/venus_ivshmem.ko
 insmod /usr/lib/venus/modules/rv_guest_pool.ko
+case "$gpu" in
+    nvidia) target=nvidia_drm; icd=nvidia ;;
+    amd) target=amdgpu; icd=radeon ;;
+    intel) target=xe; icd=intel ;;
+    nouveau) target=nouveau; icd=nouveau ;;
+esac
+export VK_DRIVER_FILES="/etc/vulkan/icd.d/${icd}_icd.json"
+test -s "$VK_DRIVER_FILES"
 while IFS= read -r module; do
     case "$module" in
         nvidia.ko)
             insmod "/usr/lib/venus/modules/$module" \
                 NVreg_PreserveVideoMemoryAllocations=1 NVreg_UseKernelSuspendNotifiers=0 \
                 NVreg_TemporaryFilePath="$vram"
+            ;;
+        xe.ko)
+            # Xe still gates some discrete PCI IDs, including DG2, behind
+            # force_probe. Enable only the Intel device assigned to this VM.
+            [[ ${VENUS_INTEL_DEVICE:-} =~ ^[[:xdigit:]]{4}$ ]]
+            insmod "/usr/lib/venus/modules/$module" force_probe="$VENUS_INTEL_DEVICE"
             ;;
         nvidia-drm.ko)
             insmod "/usr/lib/venus/modules/$module" modeset=1
@@ -104,22 +138,23 @@ while IFS= read -r module; do
             insmod "/usr/lib/venus/modules/$module"
             ;;
     esac
-done </usr/lib/venus/modules/gpu-load-list
+done <"/usr/lib/venus/modules/gpu-load-list.$target"
 
 gpu_nodes=()
 case "$gpu" in
     nvidia)
-        export VK_DRIVER_FILES=/etc/vulkan/icd.d/nvidia_icd.json
         test -e /dev/nvidia0 || mknod -m 0660 /dev/nvidia0 c 195 0
         test -e /dev/nvidiactl || mknod -m 0660 /dev/nvidiactl c 195 255
         test -e /dev/nvidia-modeset || mknod -m 0660 /dev/nvidia-modeset c 195 254
         gpu_nodes=(/dev/nvidia0 /dev/nvidiactl /dev/nvidia-modeset)
         ;;
-    nouveau)
-        export VK_DRIVER_FILES=/etc/vulkan/icd.d/nouveau_icd.json
+    amd|intel|nouveau)
         shopt -s nullglob
         render_nodes=(/dev/dri/renderD*)
-        test "${#render_nodes[@]}" -gt 0
+        if [[ ${#render_nodes[@]} == 0 ]]; then
+            echo "Linux $target did not create a DRM render node. Check the PCI and firmware messages above."
+            startup_failed
+        fi
         shopt -u nullglob
         ;;
     *)

@@ -180,6 +180,9 @@ def build(args, root, guest_inputs):
     for dependency in command_output("/usr/bin/otool", "-L", loader).splitlines()[2:]:
         if not dependency.strip().startswith(("/usr/lib/", "/System/Library/")):
             raise ValueError(f"Vulkan loader has an external dependency: {dependency.strip()}")
+    guest_notices = args.guest / "guest-gpu-notices"
+    if guest_notices.exists():
+        shutil.copytree(guest_notices, license_dir / "Guest-GPU")
     loader_notices = license_dir / "Vulkan-Loader"
     shutil.copytree(args.loader_source / "LICENSES", loader_notices)
     shutil.copy2(args.loader_source / "LICENSE.txt", loader_notices)
@@ -215,6 +218,21 @@ def package(args):
     if not args.guest:
         raise ValueError("Set VENUS_GUEST_ARTIFACTS_DIR to the Linux guest build's guest/artifacts directory")
     guest_inputs = [input_file(args.guest / filename) for filename in GUEST_ARTIFACTS]
+    profiles = args.guest / "gpu-profiles"
+    if profiles.exists():
+        guest_inputs.append(input_file(profiles))
+        vendors = set(profiles.read_text().split())
+        notices = args.guest / "guest-gpu-notices"
+        if vendors & {"amd", "intel"}:
+            input_file(notices / "linux-firmware-whence/WHENCE")
+            input_file(notices / "linux-firmware-whence/LICENSE")
+            if not (notices / "Mesa").is_dir():
+                raise ValueError("Missing guest Mesa license notices")
+        if "amd" in vendors:
+            input_file(notices / "amd-gpu-firmware/LICENSE.amdgpu")
+        if "intel" in vendors:
+            input_file(notices / "intel-gpu-firmware/LICENSE.xe")
+            input_file(notices / "intel-gpu-firmware/LICENSE.i915")
     manifest = args.guest / "nvidia-driver.json"
     if manifest.exists():
         guest_inputs.extend((input_file(manifest), input_file(args.guest / "nvidia-driver-license.txt")))

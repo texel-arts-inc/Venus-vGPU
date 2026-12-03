@@ -38,11 +38,10 @@ struct ContentView: View {
                         .textSelection(.enabled)
                     Spacer()
                     SetupActionButton(microVM.running || microVM.disconnecting ? "Disconnect GPU" : "Start Venus") {
-                        if microVM.running { microVM.stop() } else { microVM.start(nvidiaOnly: nvidiaSetup.release != nil) }
+                        if microVM.running { microVM.stop() } else { microVM.start(nvidiaReady: nvidiaSetup.ready) }
                     }
                     .disabled(microVM.disconnecting || (!microVM.running &&
-                              (!activationManager.isExtensionKnownActive || nvidiaSetup.busy ||
-                               (nvidiaSetup.release != nil && !nvidiaSetup.ready))))
+                              (!activationManager.isExtensionKnownActive || nvidiaSetup.busy)))
                 }
                 vulkanDeviceRow
 
@@ -66,7 +65,7 @@ struct ContentView: View {
             microVM.driverChanged(active: active)
         }
         .onChange(of: microVM.readyGPUs) { _, _ in vulkan.refresh() }
-        .onChange(of: microVM.gpus.contains(where: { $0.vendor == 0x10de })) { _, hasNVIDIA in
+        .onChange(of: microVM.gpus.contains(where: \.needsNVIDIADownload)) { _, hasNVIDIA in
             if hasNVIDIA { nvidiaSetup.showAgreement() }
         }
         .sheet(isPresented: $nvidiaSetup.showingAgreement) { NVIDIAAgreementView(setup: nvidiaSetup) }

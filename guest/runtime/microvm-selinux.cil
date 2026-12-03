@@ -3,17 +3,19 @@
 (type venus_microvm_power_t)
 (type venus_microvm_power_exec_t)
 (type venus_microvm_nvidia_proc_t)
+(type venus_microvm_drm_proc_t)
 (type venus_microvm_vram_t)
 
 (typeattributeset domain (venus_microvm_bridge_t venus_microvm_power_t))
 (typeattributeset file_type (venus_microvm_bridge_exec_t venus_microvm_power_exec_t venus_microvm_vram_t))
 (typeattributeset exec_type (venus_microvm_bridge_exec_t venus_microvm_power_exec_t))
-(typeattributeset proc_type (venus_microvm_nvidia_proc_t))
+(typeattributeset proc_type (venus_microvm_nvidia_proc_t venus_microvm_drm_proc_t))
 (roletype system_r venus_microvm_bridge_t)
 (roletype system_r venus_microvm_power_t)
 (roletype object_r venus_microvm_bridge_exec_t)
 (roletype object_r venus_microvm_power_exec_t)
 (roletype object_r venus_microvm_nvidia_proc_t)
+(roletype object_r venus_microvm_drm_proc_t)
 (roletype object_r venus_microvm_vram_t)
 
 (typetransition init_t venus_microvm_bridge_exec_t process venus_microvm_bridge_t)
@@ -65,6 +67,7 @@
 (allow venus_microvm_power_t console_device_t (chr_file (getattr read write)))
 (allow venus_microvm_power_t proc_t (dir (search)))
 (allow venus_microvm_power_t venus_microvm_nvidia_proc_t (file (getattr open read write)))
+(allow venus_microvm_power_t venus_microvm_drm_proc_t (file (getattr open write)))
 (allow venus_microvm_power_t var_t (dir (search)))
 (allow venus_microvm_power_t var_lib_t (dir (search)))
 
@@ -78,6 +81,9 @@
 (context venus_microvm_nvidia_proc_context (system_u object_r venus_microvm_nvidia_proc_t ((s0) (s0))))
 (genfscon proc "/driver/nvidia/suspend" venus_microvm_nvidia_proc_context)
 (genfscon proc "/driver/nvidia/params" venus_microvm_nvidia_proc_context)
+
+(context venus_microvm_drm_proc_context (system_u object_r venus_microvm_drm_proc_t ((s0) (s0))))
+(genfscon proc "/driver/venus_gpu_power" venus_microvm_drm_proc_context)
 
 (type venus_microvm_port_t)
 (type venus_microvm_renderer_t)
