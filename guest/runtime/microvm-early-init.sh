@@ -13,7 +13,16 @@ for ((attempt = 0; attempt < 100; attempt++)); do
     [[ -b /dev/vdb ]] && break
     sleep 0.1
 done
-mount -t ext4 -o ro /dev/vdb /newroot
+if [[ -x /provision-nvidia ]]; then
+    mount -t ext4 -o rw /dev/vdb /newroot
+    if ! /provision-nvidia /newroot; then
+        echo 'NVIDIA driver provisioning failed.'
+        exit 1
+    fi
+    mount -o remount,ro /newroot
+else
+    mount -t ext4 -o ro /dev/vdb /newroot
+fi
 mount --move /dev /newroot/dev
 mount --move /proc /newroot/proc
 mount --move /sys /newroot/sys

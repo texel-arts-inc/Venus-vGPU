@@ -3,7 +3,7 @@
 set -euo pipefail
 source_dir=$1 build=$2 output=$3 gpu=$4 vram_mib=$5 qemu_img=$6 python=$7
 renderer=$8 virgl_lib=$9 virgl_server=${10} pm_bridge=${11} gpu_power=${12}
-bootstrap=${13} poweroff=${14}
+bootstrap=${13} poweroff=${14} external_nvidia=${15:-OFF}
 export LC_ALL=C TZ=UTC
 export E2FSPROGS_FAKE_TIME=$SOURCE_DATE_EPOCH
 unset LD_LIBRARY_PATH
@@ -43,7 +43,9 @@ add_file() {
 
 add_elf() {
     local source=$1 destination=$2 linked dependency
-    add_file "$source" "$destination"
+    if [[ $external_nvidia != ON || $source != "$nvidia/"* ]]; then
+        add_file "$source" "$destination"
+    fi
     if ! linked=$(ldd "$source") || [[ $linked == *'not found'* ]]; then
         printf '%s\n' "$linked" >&2
         return 1
@@ -53,8 +55,14 @@ add_elf() {
             */libvirglrenderer.so.1) continue ;; # Staged above under its guest SONAME.
             "$nvidia/"*)
                 # Install the name reported by ldd, including versioned DT_NEEDED entries.
-                add_file "$dependency" "/usr/lib64/${dependency##*/}"
+                if [[ $external_nvidia != ON ]]; then
+                    add_file "$dependency" "/usr/lib64/${dependency##*/}"
+                fi
                 continue
+                ;;
+            */libcuda.so*|*/libnvcuvid.so*|*/libnvidia-*.so*|*/libGLX_nvidia.so*|*/libEGL_nvidia.so*)
+                printf 'NVIDIA dependency was resolved outside the pinned archive: %s\n' "$dependency" >&2
+                return 1
                 ;;
         esac
         add_file "$dependency" "$dependency"
@@ -97,6 +105,7 @@ printf 'root:x:0:\nvenus:x:1000:\n' > "$runtime/etc/group"
 
 if [[ $gpu == nvidia ]]; then
     version=620.85.02
+    ln -sfn "libcuda.so.$version" "$nvidia/libcuda.so.1"
     export LD_LIBRARY_PATH=$nvidia
     add_elf "$nvidia/libGLX_nvidia.so.$version" /usr/lib64/libGLX_nvidia.so.0
     add_elf "$nvidia/libEGL_nvidia.so.$version" /usr/lib64/libEGL_nvidia.so.0
@@ -108,24 +117,67 @@ if [[ $gpu == nvidia ]]; then
         add_elf "$nvidia/libnvidia-present.so.$version" "/usr/lib64/libnvidia-present.so.$version"
     fi
     unset LD_LIBRARY_PATH
-    # Check the staged root in isolation so the builder cannot supply missing libraries.
-    for library in libGLX_nvidia.so.0 libEGL_nvidia.so.0 libnvidia-ml.so.1; do
-        if ! chroot "$runtime" /lib/ld-linux-aarch64.so.1 --list "/usr/lib64/$library"; then
-            printf 'NVIDIA dependency check failed in the guest image: %s\n' "$library" >&2
-            exit 1
-        fi
-    done
-    add_file "$nvidia/nvidia_icd.json" /etc/vulkan/icd.d/nvidia_icd.json
-    add_file "$nvidia/10_nvidia.json" /usr/share/glvnd/egl_vendor.d/10_nvidia.json
-    add_file "$nvidia/LICENSE" /usr/share/licenses/nvidia-driver/LICENSE
-    while IFS= read -r firmware; do
-        [[ -n $firmware ]] || continue
-        source="$nvidia/firmware/$firmware"
-        if [[ ! -f $source ]]; then
-            source="$nvidia/firmware/${firmware##*/}"
-        fi
-        add_file "$source" "/usr/lib/firmware/$firmware"
-    done < <(modinfo -F firmware "$build/guest-modules/nvidia.ko")
+    if [[ $external_nvidia == ON ]]; then
+        manifest="$source_dir/runtime/nvidia-driver.json"
+        cp "$manifest" "$result/nvidia-driver.json"
+        license="$build/NVIDIA-$version-license.txt"
+        read -r actual _ <<< "$(sha256sum "$license")"
+        test "$actual" = "$("$python" -c 'import json, sys; print(json.load(open(sys.argv[1]))["licenseSHA256"])' "$manifest")"
+        cp "$license" "$result/nvidia-driver-license.txt"
+        "$python" - "$manifest" > "$runtime/etc/venus-nvidia-data" <<'PYDATA'
+import json
+import sys
+with open(sys.argv[1]) as source:
+    data = json.load(source)
+print(data["version"], data["archiveSize"], data["archiveOffset"], data["archiveSHA256"])
+PYDATA
+        # The early boot path runs before SELinux loads its policy. Create and
+        # label destinations in the base image so provisioning only writes bytes.
+        mkdir -p "$runtime/usr/share/glvnd/egl_vendor.d" "$runtime/usr/share/licenses/nvidia-driver"
+        for name in libGLX_nvidia libEGL_nvidia libnvidia-ml libnvidia-cfg libnvidia-eglcore \
+                    libnvidia-glcore libnvidia-glsi libnvidia-glvkspirv libnvidia-gpucomp \
+                    libnvidia-rtcore libnvidia-allocator libnvidia-tls libnvidia-rmapi-tegra libnvidia-present libcuda; do
+            source="$name.so.$version"
+            case "$name" in
+                libGLX_nvidia|libEGL_nvidia) destination="$name.so.0" ;;
+                libnvidia-ml|libcuda) destination="$name.so.1" ;;
+                *) destination="$source" ;;
+            esac
+            install -m 0644 /dev/null "$runtime/usr/lib64/$destination"
+            printf '%s %s\n' "$source" "usr/lib64/$destination"
+        done > "$runtime/etc/venus-nvidia-files"
+        for entry in 'LICENSE usr/share/licenses/nvidia-driver/LICENSE' \
+                     'nvidia_icd.json etc/vulkan/icd.d/nvidia_icd.json' \
+                     '10_nvidia.json usr/share/glvnd/egl_vendor.d/10_nvidia.json'; do
+            read -r source destination <<< "$entry"
+            install -m 0644 /dev/null "$runtime/$destination"
+            printf '%s %s\n' "$source" "$destination"
+        done >> "$runtime/etc/venus-nvidia-files"
+        while IFS= read -r firmware; do
+            [[ -n $firmware ]] || continue
+            install -D -m 0644 /dev/null "$runtime/usr/lib/firmware/$firmware"
+            printf '%s %s\n' "firmware/${firmware##*/}" "usr/lib/firmware/$firmware"
+        done < <(modinfo -F firmware "$build/guest-modules/nvidia.ko" | sort -u) >> "$runtime/etc/venus-nvidia-files"
+    else
+        # Check the staged root in isolation so the builder cannot supply missing libraries.
+        for library in libGLX_nvidia.so.0 libEGL_nvidia.so.0 libnvidia-ml.so.1; do
+            if ! chroot "$runtime" /lib/ld-linux-aarch64.so.1 --list "/usr/lib64/$library"; then
+                printf 'NVIDIA dependency check failed in the guest image: %s\n' "$library" >&2
+                exit 1
+            fi
+        done
+        add_file "$nvidia/nvidia_icd.json" /etc/vulkan/icd.d/nvidia_icd.json
+        add_file "$nvidia/10_nvidia.json" /usr/share/glvnd/egl_vendor.d/10_nvidia.json
+        add_file "$nvidia/LICENSE" /usr/share/licenses/nvidia-driver/LICENSE
+        while IFS= read -r firmware; do
+            [[ -n $firmware ]] || continue
+            source="$nvidia/firmware/$firmware"
+            if [[ ! -f $source ]]; then
+                source="$nvidia/firmware/${firmware##*/}"
+            fi
+            add_file "$source" "/usr/lib/firmware/$firmware"
+        done < <(modinfo -F firmware "$build/guest-modules/nvidia.ko")
+    fi
 elif [[ $gpu == nouveau ]]; then
     icds=(/usr/share/vulkan/icd.d/nouveau_icd*.json)
     if [[ ${#icds[@]} != 1 || ! -f ${icds[0]} ]]; then
@@ -171,6 +223,12 @@ for command in bash mount mkdir sleep; do
 done
 install -m 0755 "$source_dir/runtime/microvm-early-init.sh" "$early/init"
 add_elf "$bootstrap" /bootstrap-policy
+if [[ $external_nvidia == ON ]]; then
+    for command in head tail sha256sum tar zstd cat rm chroot; do
+        add_elf "$(command -v "$command")" "/usr/bin/$command"
+    done
+    install -m 0755 "$source_dir/runtime/provision-nvidia.sh" "$early/provision-nvidia"
+fi
 
 find "$runtime" "$early" -print0 | xargs -0 touch -h -d "@$SOURCE_DATE_EPOCH"
 (
@@ -183,6 +241,9 @@ root_uuid=fbefbfbb-46f3-4041-a4cf-00e17d5f4132
 vram_uuid=6077afdf-362b-4173-a162-a72b20486076
 root_size_mib=$(du -sm "$runtime" | cut -f1)
 root_size_mib=$((root_size_mib + 256))
+if [[ $external_nvidia == ON ]]; then
+    root_size_mib=$((root_size_mib + 1024))
+fi
 truncate -s "${root_size_mib}M" "$work/venus-root.ext4"
 mke2fs -q -t ext4 -m 0 -U "$root_uuid" -L venus-runtime \
     -E "root_owner=0:0,no_copy_xattrs,hash_seed=$root_uuid,lazy_itable_init=0,lazy_journal_init=0" \
@@ -205,7 +266,14 @@ install -m 0644 "$build/kbuild/arch/arm64/boot/Image" "$result/Image"
 rpm -qa --qf '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n' | sort > "$result/builder-rpms.txt"
 (
     cd "$result"
-    sha256sum Image guest.initrd venus-root.qcow2 vram.qcow2 builder-rpms.txt > SHA256SUMS
+    files=(Image guest.initrd venus-root.qcow2 vram.qcow2 builder-rpms.txt)
+    if [[ $external_nvidia == ON ]]; then
+        files+=(nvidia-driver.json nvidia-driver-license.txt)
+    fi
+    sha256sum "${files[@]}" > SHA256SUMS
 )
 mkdir -p "$output"
+if [[ $external_nvidia != ON ]]; then
+    rm -f -- "$output/nvidia-driver.json" "$output/nvidia-driver-license.txt"
+fi
 mv -f -- "$result/"* "$output/"

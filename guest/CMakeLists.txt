@@ -12,6 +12,10 @@ set(VENUS_GUEST_LINUX_ARCHIVE "" CACHE FILEPATH "Local kernel.org Linux 7.3.7 .t
 set(VENUS_GUEST_MODULE_KEY "" CACHE FILEPATH "Private RSA signing key and certificate in a combined PEM")
 set(VENUS_GUEST_NVIDIA_INSTALLER "" CACHE FILEPATH "Local NVIDIA-Linux-aarch64-620.85.02.run")
 set(VENUS_GUEST_NVIDIA_SHA256 "877d18c040c4a02246ef0a58df343dc606a3593adb9fc342bc49e6fd36f8bdf2")
+option(VENUS_GUEST_EXTERNAL_NVIDIA "Build the guest for first-launch NVIDIA driver provisioning" OFF)
+if(VENUS_GUEST_EXTERNAL_NVIDIA AND NOT VENUS_GUEST_GPU STREQUAL "nvidia")
+  message(FATAL_ERROR "VENUS_GUEST_EXTERNAL_NVIDIA requires the NVIDIA guest profile.")
+endif()
 option(VENUS_GUEST_DOWNLOAD_NVIDIA "Download the pinned NVIDIA installer" OFF)
 set(VENUS_GUEST_SOURCE_DATE_EPOCH "1793966400" CACHE STRING "Unix timestamp used for guest builds")
 set(VENUS_GUEST_VRAM_SIZE_MIB "24576" CACHE STRING "VRAM scratch capacity in MiB")
@@ -170,9 +174,13 @@ add_custom_command(
   USES_TERMINAL VERBATIM)
 add_custom_target(venus-guest-kernel DEPENDS "${guest_kernel_stamp}")
 
+set(driver_manifest)
+if(VENUS_GUEST_EXTERNAL_NVIDIA)
+  set(driver_manifest "${guest_artifacts}/nvidia-driver.json" "${guest_artifacts}/nvidia-driver-license.txt")
+endif()
 set(guest_files "${guest_artifacts}/Image" "${guest_artifacts}/guest.initrd"
                 "${guest_artifacts}/venus-root.qcow2" "${guest_artifacts}/vram.qcow2"
-                "${guest_artifacts}/SHA256SUMS" "${guest_artifacts}/builder-rpms.txt")
+                "${guest_artifacts}/SHA256SUMS" "${guest_artifacts}/builder-rpms.txt" ${driver_manifest})
 file(GLOB guest_runtime_inputs CONFIGURE_DEPENDS LIST_DIRECTORIES false "${guest_runtime}/*")
 add_custom_command(
   OUTPUT ${guest_files}
@@ -183,6 +191,7 @@ add_custom_command(
           "$<TARGET_FILE:venus-guest-renderer>" "${virgl_lib}" "${virgl_server}"
           "$<TARGET_FILE:venus-guest-bridge>" "$<TARGET_FILE:venus-guest-power>"
           "$<TARGET_FILE:venus-guest-bootstrap>" "$<TARGET_FILE:venus-guest-poweroff>"
+          "${VENUS_GUEST_EXTERNAL_NVIDIA}"
   DEPENDS "${guest_kernel_stamp}" "${virgl_lib}" "${virgl_server}" "${guest_build}/guest-inputs"
           venus-guest-renderer venus-guest-bridge venus-guest-power venus-guest-bootstrap venus-guest-poweroff
           "${guest_dir}/cmake/build-images.sh" "${guest_dir}/cmake/label-ext4.py" ${guest_runtime_inputs}

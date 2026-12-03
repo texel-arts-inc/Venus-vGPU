@@ -1,0 +1,9 @@
+{
+  "version": "620.85.02",
+  "archive": "https://download.nvidia.com/XFree86/Linux-aarch64/620.85.02/NVIDIA-Linux-aarch64-620.85.02.run",
+  "archiveSHA256": "877d18c040c4a02246ef0a58df343dc606a3593adb9fc342bc49e6fd36f8bdf2",
+  "archiveSize": 402640347,
+  "archiveOffset": 111257,
+  "license": "https://download.nvidia.com/XFree86/Linux-aarch64/620.85.02/license.txt",
+  "licenseSHA256": "c692fb14ad4f499c6aee1b9e144e6905148c420e6225b17cb2937366c1e507ad"
+}
