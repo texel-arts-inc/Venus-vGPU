@@ -183,6 +183,16 @@ def build(args, root, guest_inputs):
     guest_notices = args.guest / "guest-gpu-notices"
     if guest_notices.exists():
         shutil.copytree(guest_notices, license_dir / "Guest-GPU")
+    fedora_notices = args.guest / "guest-fedora-notices"
+    shutil.copytree(fedora_notices, license_dir / "Guest-Fedora")
+    agreement = args.guest / "nvidia-driver-license.txt"
+    if agreement.is_file():
+        nvidia_notices = license_dir / "NVIDIA"
+        nvidia_notices.mkdir()
+        shutil.copy2(agreement, nvidia_notices / "Driver License Agreement.txt")
+    firmware_notice = contents / "Resources/QEMU/edk2-licenses.txt"
+    if firmware_notice.is_file():
+        shutil.copy2(firmware_notice, license_dir / "EDK2 License Notices.txt")
     loader_notices = license_dir / "Vulkan-Loader"
     shutil.copytree(args.loader_source / "LICENSES", loader_notices)
     shutil.copy2(args.loader_source / "LICENSE.txt", loader_notices)
@@ -218,6 +228,7 @@ def package(args):
     if not args.guest:
         raise ValueError("Set VENUS_GUEST_ARTIFACTS_DIR to the Linux guest build's guest/artifacts directory")
     guest_inputs = [input_file(args.guest / filename) for filename in GUEST_ARTIFACTS]
+    input_file(args.guest / "guest-fedora-notices/Components.tsv")
     profiles = args.guest / "gpu-profiles"
     if profiles.exists():
         guest_inputs.append(input_file(profiles))

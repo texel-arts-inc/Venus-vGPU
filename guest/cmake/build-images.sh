@@ -42,6 +42,7 @@ add_file() {
     local source=$1 destination=$2
     install -d "$image_tree$(dirname "$destination")"
     cp -L -- "$source" "$image_tree$destination"
+    printf '%s:%s\t%s\n' "${image_tree##*/}" "$destination" "$source" >> "$work/fedora-files.tsv"
 }
 
 add_elf() {
@@ -104,6 +105,7 @@ add_elf /usr/lib64/libEGL.so.1 /usr/lib64/libEGL.so.1
 
 install -m 0755 "$source_dir/runtime/microvm-init.sh" "$runtime/init"
 install -m 0644 "$policy" "$runtime/etc/venus-policy"
+printf 'runtime:/etc/venus-policy\trpm:%s\n' selinux-policy selinux-policy-targeted >> "$work/fedora-files.tsv"
 install -m 0644 "$source_dir/runtime/microvm-device-contexts" "$runtime/etc/venus-device-contexts"
 install -m 0644 "$build/guest-modules/"* "$runtime/usr/lib/venus/modules/"
 printf '%s\n' "${profiles[@]}" > "$result/gpu-profiles"
@@ -380,6 +382,8 @@ e2fsck -fn "$work/venus-vram.ext4"
 "$qemu_img" check "$result/venus-root.qcow2"
 "$qemu_img" check "$result/vram.qcow2"
 install -m 0644 "$build/kbuild/arch/arm64/boot/Image" "$result/Image"
+"$python" "$source_dir/cmake/fedora-notices.py" "$work/fedora-files.tsv" \
+    "$source_dir/licenses/fedora" "$result/guest-fedora-notices"
 rpm -qa --qf '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n' | sort > "$result/builder-rpms.txt"
 (
     cd "$result"
@@ -390,11 +394,12 @@ rpm -qa --qf '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n' | sort > "$re
     if [[ -d guest-gpu-notices ]]; then
         while IFS= read -r notice; do files+=("$notice"); done < <(find guest-gpu-notices -type f | sort)
     fi
+    while IFS= read -r notice; do files+=("$notice"); done < <(find guest-fedora-notices -type f | sort)
     sha256sum "${files[@]}" > SHA256SUMS
 )
 mkdir -p "$output"
 if [[ $external_nvidia != ON ]]; then
     rm -f -- "$output/nvidia-driver.json" "$output/nvidia-driver-license.txt"
 fi
-rm -rf -- "$output/guest-gpu-notices"
+rm -rf -- "$output/guest-gpu-notices" "$output/guest-fedora-notices"
 mv -f -- "$result/"* "$output/"

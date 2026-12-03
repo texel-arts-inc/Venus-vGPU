@@ -9,6 +9,7 @@ struct ContentView: View {
     @State private var statusTimer: Timer?
     @State private var confirmNVIDIAUninstall = false
     @State private var confirmUninstall = false
+    @State private var showingLicenses = false
     @State private var uninstallAfterShutdown = false
 
     var body: some View {
@@ -69,6 +70,7 @@ struct ContentView: View {
             if hasNVIDIA { nvidiaSetup.showAgreement() }
         }
         .sheet(isPresented: $nvidiaSetup.showingAgreement) { NVIDIAAgreementView(setup: nvidiaSetup) }
+        .sheet(isPresented: $showingLicenses) { LicenseView() }
         .onChange(of: microVM.disconnecting) { _, disconnecting in
             guard !disconnecting, uninstallAfterShutdown else { return }
             uninstallAfterShutdown = false
@@ -124,6 +126,8 @@ struct ContentView: View {
                     .font(.callout)
                     .foregroundStyle(.green)
             }
+
+            Button("Licenses…") { showingLicenses = true }
 
             Button("Uninstall Venus…") { confirmUninstall = true }
                 .disabled(!canUninstallVenus)

@@ -187,7 +187,8 @@ if(VENUS_GUEST_EXTERNAL_NVIDIA)
 endif()
 set(guest_files "${guest_artifacts}/Image" "${guest_artifacts}/guest.initrd"
                 "${guest_artifacts}/venus-root.qcow2" "${guest_artifacts}/vram.qcow2"
-                "${guest_artifacts}/gpu-profiles" "${guest_artifacts}/SHA256SUMS" "${guest_artifacts}/builder-rpms.txt" ${driver_manifest})
+                "${guest_artifacts}/gpu-profiles" "${guest_artifacts}/SHA256SUMS" "${guest_artifacts}/builder-rpms.txt"
+                "${guest_artifacts}/guest-fedora-notices/Components.tsv" ${driver_manifest})
 if(VENUS_GUEST_GPU MATCHES "^(amd|intel|multi)$")
   set(gpu_notices "${guest_artifacts}/guest-gpu-notices")
   list(APPEND guest_files "${gpu_notices}/linux-firmware-whence/WHENCE"
@@ -201,6 +202,7 @@ if(VENUS_GUEST_GPU MATCHES "^(amd|intel|multi)$")
   endif()
 endif()
 file(GLOB guest_runtime_inputs CONFIGURE_DEPENDS LIST_DIRECTORIES false "${guest_runtime}/*")
+file(GLOB_RECURSE fedora_notice_inputs CONFIGURE_DEPENDS LIST_DIRECTORIES false "${guest_dir}/licenses/fedora/*")
 add_custom_command(
   OUTPUT ${guest_files}
   COMMAND "${CMAKE_COMMAND}" -E env "SOURCE_DATE_EPOCH=${VENUS_GUEST_SOURCE_DATE_EPOCH}"
@@ -213,6 +215,6 @@ add_custom_command(
           "${VENUS_GUEST_EXTERNAL_NVIDIA}" "${VENUS_GUEST_MESA_PREFIX}"
   DEPENDS "${guest_kernel_stamp}" "${virgl_lib}" "${virgl_server}" "${guest_build}/guest-inputs"
           venus-guest-renderer venus-guest-bridge venus-guest-power venus-guest-bootstrap venus-guest-poweroff
-          "${guest_dir}/cmake/build-images.sh" "${guest_dir}/cmake/gpu-profiles.sh" "${guest_dir}/cmake/label-ext4.py" ${guest_runtime_inputs}
+          "${guest_dir}/cmake/build-images.sh" "${guest_dir}/cmake/gpu-profiles.sh" "${guest_dir}/cmake/label-ext4.py" "${guest_dir}/cmake/fedora-notices.py" ${guest_runtime_inputs} ${fedora_notice_inputs}
   USES_TERMINAL VERBATIM)
 add_custom_target(venus-guest ALL DEPENDS ${guest_files})

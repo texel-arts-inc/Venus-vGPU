@@ -35,7 +35,7 @@ set(app_executable "${CMAKE_CURRENT_BINARY_DIR}/app/Venus")
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/app")
 configure_file(app/Info.plist.in app/Info.plist @ONLY)
 set(app_sources
-    app/ContentView.swift app/NVIDIASetup.swift app/MoveToApplications.swift
+    app/ContentView.swift app/LicenseView.swift app/NVIDIASetup.swift app/MoveToApplications.swift
     app/SystemExtensionActivationManager.swift app/VenusMicroVM.swift app/VulkanDevices.swift app/VFIOUserHostAppApp.swift)
 add_custom_command(OUTPUT "${app_executable}"
     COMMAND "${VENUS_XCRUN}" --sdk macosx swiftc -O -target "arm64-apple-macosx${VENUS_MACOS_MIN_VERSION}"
