@@ -1,0 +1,606 @@
+diff --git a/accel/hvf/hvf-all.c b/accel/hvf/hvf-all.c
+index 429b317..b1aa889 100644
+--- a/accel/hvf/hvf-all.c
++++ b/accel/hvf/hvf-all.c
+@@ -16,6 +16,10 @@
+ #include "exec/cpu-common.h"
+ #include "system/address-spaces.h"
+ #include "system/memory.h"
++#include "system/ramblock.h"
++#ifdef __aarch64__
++#include "system/apple-dma-guard.h"
++#endif
+ #include "system/hvf.h"
+ #include "system/hvf_int.h"
+ #include "hw/core/cpu.h"
+@@ -143,6 +147,74 @@ static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
+     assert_hvf_ok(ret);
+ }
+ 
++#ifdef __aarch64__
++/* Called with the vCPUs stopped and the BQL held. */
++void hvf_reclaim_reported_ram(uint64_t gpa, void *host, size_t size)
++{
++    MemoryRegionSection section;
++    ram_addr_t offset;
++    RAMBlock *rb;
++    hv_return_t ret;
++    size_t page_size = qemu_real_host_page_size();
++
++    if (!size || gpa > UINT64_MAX - size ||
++        !QEMU_IS_ALIGNED(gpa | (uintptr_t)host | size, page_size) ||
++        apple_dma_pin_overlaps(host, size)) {
++        return;
++    }
++
++    section = memory_region_find(get_system_memory(), gpa, size);
++    if (!section.mr) {
++        return;
++    }
++
++    /*
++     * The VirtIO address and host pointer must describe the same RAM.
++     * Reject shared, file-backed, externally allocated and MMIO memory.
++     */
++    if (section.offset_within_address_space != gpa ||
++        int128_ne(section.size, int128_make64(size)) ||
++        !memory_region_is_ram(section.mr) || section.readonly ||
++        memory_region_is_ram_device(section.mr) || section.nonvolatile ||
++        memory_region_get_dirty_log_mask(section.mr) ||
++        memory_region_get_ram_ptr(section.mr) +
++            section.offset_within_region != host) {
++        goto out;
++    }
++
++    rb = qemu_ram_block_from_host(host, false, &offset);
++    if (!rb || rb->mr != section.mr ||
++        (rb->flags & (RAM_SHARED | RAM_PREALLOC | RAM_GUEST_MEMFD)) ||
++        rb->fd >= 0 || offset > rb->used_length ||
++        size > rb->used_length - offset) {
++        goto out;
++    }
++
++    ret = hv_vm_unmap(gpa, size);
++    if (ret != HV_SUCCESS) {
++        trace_hvf_reclaim_report(gpa, size, ret, 0);
++        goto out;
++    }
++
++    /*
++     * HVF wires this backing. Replace it at the same VA while the stage-2
++     * mapping is down, so existing QEMU pointers stay valid and future
++     * guest writes fault in fresh zero-filled pages.
++     */
++    void *backing = mmap(host, size, PROT_READ | PROT_WRITE,
++                         MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
++    int map_error = backing == MAP_FAILED ? errno : 0;
++
++    ret = hv_vm_map(host, gpa, size,
++                    HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
++    trace_hvf_reclaim_report(gpa, size, ret, map_error);
++    assert_hvf_ok(ret);
++
++out:
++    memory_region_unref(section.mr);
++}
++#endif
++
+ static void hvf_log_start(MemoryListener *listener,
+                           MemoryRegionSection *section, int old, int new)
+ {
+diff --git a/accel/hvf/trace-events b/accel/hvf/trace-events
+index f989da5..833d32c 100644
+--- a/accel/hvf/trace-events
++++ b/accel/hvf/trace-events
+@@ -6,3 +6,5 @@
+ hvf_vm_map(uint64_t paddr, uint64_t size, void *vaddr, uint8_t flags, const char r, const char w, const char e) "paddr:0x%016"PRIx64" size:0x%08"PRIx64" vaddr:%p flags:0x%02x/%c%c%c"
+ hvf_vm_unmap(uint64_t paddr, uint64_t size) "paddr:0x%016"PRIx64" size:0x%08"PRIx64
+ hvf_vm_protect(uint64_t paddr, size_t size, uint8_t flags, const char r, const char w, const char e) "paddr:0x%016"PRIx64" size:0x%08zx flags:0x%02x/%c%c%c"
++
++hvf_reclaim_report(uint64_t gpa, uint64_t size, int hv_result, int map_error) "gpa 0x%" PRIx64 " size 0x%" PRIx64 " hv_result 0x%x mmap_errno %d"
+diff --git a/accel/stubs/hvf-stub.c b/accel/stubs/hvf-stub.c
+index 7643e8c..ff04142 100644
+--- a/accel/stubs/hvf-stub.c
++++ b/accel/stubs/hvf-stub.c
+@@ -22,3 +22,10 @@ void hvf_nested_virt_enable(bool nested_virt)
+      * As such, do nothing here instead of marking as unreachable.
+      */
+ }
++
++#if defined(__APPLE__) && defined(__aarch64__)
++void hvf_reclaim_reported_ram(uint64_t gpa, void *host, size_t size)
++{
++    g_assert_not_reached();
++}
++#endif
+diff --git a/hw/vfio/apple-dext-client.c b/hw/vfio/apple-dext-client.c
+index 7a5e904..9c50f12 100644
+--- a/hw/vfio/apple-dext-client.c
++++ b/hw/vfio/apple-dext-client.c
+@@ -8,6 +8,9 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#ifdef __aarch64__
++#include "system/apple-dma-guard.h"
++#endif
+ 
+ #include "apple-dext-client.h"
+ 
+@@ -372,16 +375,23 @@ apple_dext_register_dma(io_connect_t connection,
+     uint32_t outputCount = 3;
+     kern_return_t kr;
+ 
+-    if (connection == IO_OBJECT_NULL) {
++    if (connection == IO_OBJECT_NULL || !size ||
++        size - 1 > UINT64_MAX - client_va) {
+         return kIOReturnBadArgument;
+     }
+ 
++#ifdef __aarch64__
++    AppleDMAPin *pin = apple_dma_pin_begin(connection, iova, client_va, size);
++#endif
+     kr = IOConnectCallMethod(connection,
+                              kSelectorRegisterDMARegion,
+                              input, 3,
+                              NULL, 0,
+                              output, &outputCount,
+                              NULL, NULL);
++#ifdef __aarch64__
++    apple_dma_pin_finish(pin, kr == KERN_SUCCESS);
++#endif
+     if (kr != KERN_SUCCESS) {
+         return kr;
+     }
+@@ -482,12 +492,18 @@ apple_dext_unregister_dma(io_connect_t connection,
+         return kIOReturnBadArgument;
+     }
+ 
+-    return IOConnectCallMethod(connection,
+-                               kSelectorUnregisterDMARegion,
+-                               input, 1,
+-                               NULL, 0,
+-                               NULL, NULL,
+-                               NULL, NULL);
++    uint64_t complete = 0;
++    uint32_t output_count = 1;
++    kern_return_t kr = IOConnectCallMethod(connection,
++                                          kSelectorUnregisterDMARegion,
++                                          input, 1, NULL, 0,
++                                          &complete, &output_count, NULL, NULL);
++#ifdef __aarch64__
++    apple_dma_pin_release(connection, iova,
++                          kr == KERN_SUCCESS && output_count == 1 &&
++                          complete == 1);
++#endif
++    return kr;
+ }
+ 
+ kern_return_t
+diff --git a/hw/vfio/container-apple.c b/hw/vfio/container-apple.c
+index 3950129..d149f78 100644
+--- a/hw/vfio/container-apple.c
++++ b/hw/vfio/container-apple.c
+@@ -93,7 +93,7 @@ static AppleVFIOContainer *apple_vfio_container_connect(AddressSpace *as,
+                                ? g_strdup(adev->host_root)
+                                : NULL;
+ 
+-    ret = ram_block_uncoordinated_discard_disable(true);
++    ret = ram_block_apple_dma_discard_disable(true);
+     if (ret) {
+         error_setg_errno(errp, -ret, "Cannot set discarding of RAM broken");
+         goto fail_unref;
+@@ -164,7 +164,7 @@ fail_shared_conn:
+                             container->dext_conn);
+     container->dext_conn = IO_OBJECT_NULL;
+ fail_discards:
+-    ram_block_uncoordinated_discard_disable(false);
++    ram_block_apple_dma_discard_disable(false);
+ fail_unref:
+     g_clear_pointer(&container->host_root, g_free);
+     object_unref(container);
+@@ -182,7 +182,7 @@ static void apple_vfio_container_disconnect(AppleVFIOContainer *container)
+     VFIOContainer *bcontainer = VFIO_IOMMU(container);
+     VFIOAddressSpace *space = bcontainer->space;
+ 
+-    ram_block_uncoordinated_discard_disable(false);
++    ram_block_apple_dma_discard_disable(false);
+     vfio_listener_unregister(bcontainer);
+ 
+     apple_vfio_dext_release(container->host_bus, container->host_device,
+diff --git a/hw/virtio/virtio-balloon.c b/hw/virtio/virtio-balloon.c
+index 07d519c..11b8f12 100644
+--- a/hw/virtio/virtio-balloon.c
++++ b/hw/virtio/virtio-balloon.c
+@@ -33,6 +33,9 @@
+ #include "qemu/error-report.h"
+ #include "migration/misc.h"
+ #include "system/reset.h"
++#include "system/cpus.h"
++#include "system/hvf.h"
++#include "system/runstate.h"
+ #include "hw/virtio/virtio-bus.h"
+ #include "hw/virtio/virtio-access.h"
+ #include "qemu/aio-wait.h"
+@@ -339,7 +342,19 @@ static void balloon_stats_set_poll_interval(Object *obj, Visitor *v,
+     balloon_stats_change_timer(s, 0);
+ }
+ 
+-static void virtio_balloon_handle_report(VirtIODevice *vdev, VirtQueue *vq)
++static bool virtio_balloon_report_inhibited(bool hvf_reclaim)
++{
++    if (!hvf_reclaim) {
++        return virtio_balloon_inhibited();
++    }
++
++    return ram_block_hvf_report_is_disabled() || !runstate_is_running() ||
++           migration_is_running() || migration_in_incoming_postcopy() ||
++           migration_in_bg_snapshot();
++}
++
++static void virtio_balloon_process_report(VirtIODevice *vdev, VirtQueue *vq,
++                                          bool hvf_reclaim)
+ {
+     VirtIOBalloon *dev = VIRTIO_BALLOON(vdev);
+     VirtQueueElement *elem;
+@@ -354,7 +369,7 @@ static void virtio_balloon_handle_report(VirtIODevice *vdev, VirtQueue *vq)
+          * accessible by another device or process, or if the guest is
+          * expecting it to retain a non-zero value.
+          */
+-        if (virtio_balloon_inhibited() || dev->poison_val) {
++        if (virtio_balloon_report_inhibited(hvf_reclaim) || dev->poison_val) {
+             goto skip_element;
+         }
+ 
+@@ -390,6 +405,12 @@ static void virtio_balloon_handle_report(VirtIODevice *vdev, VirtQueue *vq)
+                 continue;
+             }
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++            if (hvf_reclaim) {
++                hvf_reclaim_reported_ram(elem->in_addr[i], addr, size);
++                continue;
++            }
++#endif
+             ram_block_discard_range(rb, ram_offset, size);
+         }
+ 
+@@ -400,6 +421,41 @@ skip_element:
+     }
+ }
+ 
++static void virtio_balloon_handle_report(VirtIODevice *vdev, VirtQueue *vq)
++{
++    VirtIOBalloon *s = VIRTIO_BALLOON(vdev);
++
++    if (s->report_bh) {
++        qemu_bh_schedule(s->report_bh);
++        return;
++    }
++
++    virtio_balloon_process_report(vdev, vq, false);
++}
++
++#if defined(__APPLE__) && defined(__aarch64__)
++static void virtio_balloon_report_bh(void *opaque)
++{
++    VirtIOBalloon *s = opaque;
++    VirtIODevice *vdev = VIRTIO_DEVICE(s);
++    VirtQueue *vq = s->reporting_vq;
++
++    if (!virtio_queue_ready(vq) || virtio_queue_empty(vq)) {
++        return;
++    }
++
++    if (virtio_balloon_report_inhibited(true) || s->poison_val) {
++        virtio_balloon_process_report(vdev, vq, true);
++        return;
++    }
++
++    /* Drain the pending reports with one vCPU pause. */
++    pause_all_vcpus();
++    virtio_balloon_process_report(vdev, vq, true);
++    resume_all_vcpus();
++}
++#endif
++
+ static void virtio_balloon_handle_output(VirtIODevice *vdev, VirtQueue *vq)
+ {
+     VirtIOBalloon *s = VIRTIO_BALLOON(vdev);
+@@ -909,6 +965,13 @@ static void virtio_balloon_device_realize(DeviceState *dev, Error **errp)
+     if (virtio_has_feature(s->host_features, VIRTIO_BALLOON_F_REPORTING)) {
+         s->reporting_vq = virtio_add_queue(vdev, 32,
+                                            virtio_balloon_handle_report);
++#if defined(__APPLE__) && defined(__aarch64__)
++        if (hvf_enabled()) {
++            s->report_bh = aio_bh_new_guarded(qemu_get_aio_context(),
++                                             virtio_balloon_report_bh, s,
++                                             &dev->mem_reentrancy_guard);
++        }
++#endif
+     }
+ 
+     reset_stats(s);
+@@ -950,6 +1013,9 @@ static void virtio_balloon_device_unrealize(DeviceState *dev)
+     if (s->free_page_vq) {
+         virtio_delete_queue(s->free_page_vq);
+     }
++    if (s->report_bh) {
++        qemu_bh_delete(s->report_bh);
++    }
+     if (s->reporting_vq) {
+         virtio_delete_queue(s->reporting_vq);
+     }
+diff --git a/include/hw/virtio/virtio-balloon.h b/include/hw/virtio/virtio-balloon.h
+index 53bbaa4..008638e 100644
+--- a/include/hw/virtio/virtio-balloon.h
++++ b/include/hw/virtio/virtio-balloon.h
+@@ -55,6 +55,7 @@ struct VirtIOBalloon {
+     QEMUTimer *stats_timer;
+     IOThread *iothread;
+     QEMUBH *free_page_bh;
++    QEMUBH *report_bh;
+     /*
+      * Lock to synchronize threads to access the free page reporting related
+      * fields (e.g. free_page_hint_status).
+diff --git a/include/system/apple-dma-guard.h b/include/system/apple-dma-guard.h
+new file mode 100644
+index 0000000..7a387b4
+--- /dev/null
++++ b/include/system/apple-dma-guard.h
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef SYSTEM_APPLE_DMA_GUARD_H
++#define SYSTEM_APPLE_DMA_GUARD_H
++
++typedef struct AppleDMAPin AppleDMAPin;
++
++/* All operations run under the BQL, including the DriverKit calls they guard. */
++AppleDMAPin *apple_dma_pin_begin(uint32_t connection, uint64_t iova,
++                                 uint64_t host, uint64_t size);
++void apple_dma_pin_finish(AppleDMAPin *pin, bool mapped);
++void apple_dma_pin_release(uint32_t connection, uint64_t iova, bool complete);
++bool apple_dma_pin_overlaps(const void *host, size_t size);
++
++#endif
+diff --git a/include/system/hvf.h b/include/system/hvf.h
+index a961df8..7845877 100644
+--- a/include/system/hvf.h
++++ b/include/system/hvf.h
+@@ -36,6 +36,10 @@ extern bool hvf_nested_virt;
+ #define hvf_nested_virt_enabled() 0
+ #endif /* !CONFIG_HVF_IS_POSSIBLE */
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++void hvf_reclaim_reported_ram(uint64_t gpa, void *host, size_t size);
++#endif
++
+ void hvf_nested_virt_enable(bool nested_virt);
+ 
+ #define TYPE_HVF_ACCEL ACCEL_CLASS_NAME("hvf")
+diff --git a/include/system/memory.h b/include/system/memory.h
+index 2192fc9..2b92f6c 100644
+--- a/include/system/memory.h
++++ b/include/system/memory.h
+@@ -2805,6 +2805,13 @@ int ram_block_discard_disable(bool state);
+  */
+ int ram_block_uncoordinated_discard_disable(bool state);
+ 
++/*
++ * Apple VFIO excludes itself only from the HVF free-page reporting path.
++ * That path checks DriverKit DMA pins before replacing a range's backing.
++ */
++int ram_block_apple_dma_discard_disable(bool state);
++bool ram_block_hvf_report_is_disabled(void);
++
+ /*
+  * Inhibit technologies that disable discarding of pages in RAM blocks.
+  *
+diff --git a/system/apple-dma-guard.c b/system/apple-dma-guard.c
+new file mode 100644
+index 0000000..cce7efe
+--- /dev/null
++++ b/system/apple-dma-guard.c
+@@ -0,0 +1,109 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include "qemu/osdep.h"
++#include "qemu/interval-tree.h"
++#include "qemu/main-loop.h"
++#include "system/apple-dma-guard.h"
++
++typedef struct AppleDMAPinKey {
++    uint32_t connection;
++    uint64_t iova;
++} AppleDMAPinKey;
++
++struct AppleDMAPin {
++    AppleDMAPinKey key;
++    IntervalTreeNode range;
++};
++
++static IntervalTreeRoot dma_ranges;
++static GHashTable *active_dma;
++
++/*
++ * If DriverKit can't confirm a teardown, keep the interval pinned until the
++ * VM exits. Bound those retained records and stop reclaiming if the limit
++ * is reached. DMA itself can continue normally.
++ */
++static unsigned int uncertain_dma;
++#define UNCERTAIN_DMA_LIMIT 1024
++
++static guint pin_hash(gconstpointer data)
++{
++    const AppleDMAPinKey *key = data;
++
++    return key->connection ^ g_int64_hash(&key->iova);
++}
++
++static gboolean pin_equal(gconstpointer left, gconstpointer right)
++{
++    const AppleDMAPinKey *a = left, *b = right;
++
++    return a->connection == b->connection && a->iova == b->iova;
++}
++
++AppleDMAPin *apple_dma_pin_begin(uint32_t connection, uint64_t iova,
++                                 uint64_t host, uint64_t size)
++{
++    AppleDMAPin *pin;
++
++    assert(bql_locked());
++    if (uncertain_dma == UNCERTAIN_DMA_LIMIT) {
++        return NULL;
++    }
++
++    assert(size && size - 1 <= UINT64_MAX - host);
++    pin = g_new0(AppleDMAPin, 1);
++    pin->key = (AppleDMAPinKey) { connection, iova };
++    pin->range = (IntervalTreeNode) { .start = host, .last = host + size - 1 };
++    interval_tree_insert(&pin->range, &dma_ranges);
++    return pin;
++}
++
++void apple_dma_pin_finish(AppleDMAPin *pin, bool mapped)
++{
++    assert(bql_locked());
++    if (!pin) {
++        return;
++    }
++
++    if (!mapped) {
++        uncertain_dma++;
++        return;
++    }
++
++    if (!active_dma) {
++        active_dma = g_hash_table_new(pin_hash, pin_equal);
++    }
++    if (!g_hash_table_replace(active_dma, &pin->key, pin)) {
++        /* A connection handle can be reused after a disconnect. */
++        uncertain_dma++;
++    }
++}
++
++void apple_dma_pin_release(uint32_t connection, uint64_t iova, bool complete)
++{
++    AppleDMAPinKey key = { connection, iova };
++    gpointer value;
++    AppleDMAPin *pin;
++
++    assert(bql_locked());
++    if (uncertain_dma == UNCERTAIN_DMA_LIMIT || !active_dma ||
++        !g_hash_table_steal_extended(active_dma, &key, NULL, &value)) {
++        return;
++    }
++
++    pin = value;
++    if (complete) {
++        interval_tree_remove(&pin->range, &dma_ranges);
++        g_free(pin);
++    } else {
++        uncertain_dma++;
++    }
++}
++
++bool apple_dma_pin_overlaps(const void *host, size_t size)
++{
++    uintptr_t start = (uintptr_t)host;
++
++    assert(bql_locked());
++    return uncertain_dma == UNCERTAIN_DMA_LIMIT ||
++           interval_tree_iter_first(&dma_ranges, start, start + size - 1);
++}
+diff --git a/system/meson.build b/system/meson.build
+index b777938..ff2a405 100644
+--- a/system/meson.build
++++ b/system/meson.build
+@@ -41,4 +41,7 @@ if host_os == 'linux'
+ endif
+ if host_os == 'darwin'
+   system_ss.add(files('darwin-activity.m'), foundation)
++  if host_arch == 'aarch64'
++    system_ss.add(files('apple-dma-guard.c'))
++  endif
+ endif
+diff --git a/system/physmem.c b/system/physmem.c
+index c21ea92..cec02be 100644
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -4342,6 +4342,7 @@ static unsigned int ram_block_coordinated_discard_required_cnt;
+ static unsigned int ram_block_discard_disabled_cnt;
+ /* Disable only uncoordinated discards. */
+ static unsigned int ram_block_uncoordinated_discard_disabled_cnt;
++static unsigned int ram_block_apple_dma_discard_disabled_cnt;
+ static QemuMutex ram_block_discard_disable_mutex;
+ 
+ static void ram_block_discard_disable_mutex_lock(void)
+@@ -4377,22 +4378,35 @@ int ram_block_discard_disable(bool state)
+     return ret;
+ }
+ 
+-int ram_block_uncoordinated_discard_disable(bool state)
++static int ram_block_disable_uncoordinated_count(unsigned int *count,
++                                                  bool state)
+ {
+     int ret = 0;
+ 
+     ram_block_discard_disable_mutex_lock();
+     if (!state) {
+-        ram_block_uncoordinated_discard_disabled_cnt--;
++        (*count)--;
+     } else if (ram_block_discard_required_cnt) {
+         ret = -EBUSY;
+     } else {
+-        ram_block_uncoordinated_discard_disabled_cnt++;
++        (*count)++;
+     }
+     ram_block_discard_disable_mutex_unlock();
+     return ret;
+ }
+ 
++int ram_block_uncoordinated_discard_disable(bool state)
++{
++    return ram_block_disable_uncoordinated_count(
++        &ram_block_uncoordinated_discard_disabled_cnt, state);
++}
++
++int ram_block_apple_dma_discard_disable(bool state)
++{
++    return ram_block_disable_uncoordinated_count(
++        &ram_block_apple_dma_discard_disabled_cnt, state);
++}
++
+ int ram_block_discard_require(bool state)
+ {
+     int ret = 0;
+@@ -4401,7 +4415,8 @@ int ram_block_discard_require(bool state)
+     if (!state) {
+         ram_block_discard_required_cnt--;
+     } else if (ram_block_discard_disabled_cnt ||
+-               ram_block_uncoordinated_discard_disabled_cnt) {
++               ram_block_uncoordinated_discard_disabled_cnt ||
++               ram_block_apple_dma_discard_disabled_cnt) {
+         ret = -EBUSY;
+     } else {
+         ram_block_discard_required_cnt++;
+@@ -4426,12 +4441,18 @@ int ram_block_coordinated_discard_require(bool state)
+     return ret;
+ }
+ 
+-bool ram_block_discard_is_disabled(void)
++bool ram_block_hvf_report_is_disabled(void)
+ {
+     return qatomic_read(&ram_block_discard_disabled_cnt) ||
+            qatomic_read(&ram_block_uncoordinated_discard_disabled_cnt);
+ }
+ 
++bool ram_block_discard_is_disabled(void)
++{
++    return ram_block_hvf_report_is_disabled() ||
++           qatomic_read(&ram_block_apple_dma_discard_disabled_cnt);
++}
++
+ bool ram_block_discard_is_required(void)
+ {
+     return qatomic_read(&ram_block_discard_required_cnt) ||

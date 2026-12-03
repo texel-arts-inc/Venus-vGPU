@@ -34,6 +34,15 @@ VFIO, DMA, IVSHMEM, and power-management interfaces. It generates
 Device tree generation uses HVF with no physical device attached and exits
 before booting Linux. The optional `venus-dmg` target wraps the package.
 
+The guest automatically reports unused RAM to the VirtIO balloon. The arm64
+HVF runtime releases the backing of those ranges and maps clean pages at the
+same guest addresses. It preserves the shared graphics pool and any pages
+still mapped by DriverKit for GPU DMA. A DriverKit version that confirms DMA
+teardown lets QEMU reclaim those DMA pages once the guest later reports them
+free. No fixed balloon target is required. Nouveau keeps the balloon device
+but disables free-page reporting to avoid an HVF shutdown deadlock observed
+on that profile.
+
 Individual build targets are `venus-app` for the SwiftUI executable,
 `venus-driver` for the DriverKit extension, `venus-vgpud` for the
 microVM launcher, `venus-qemu` for the QEMU runtime, `venus-framework`

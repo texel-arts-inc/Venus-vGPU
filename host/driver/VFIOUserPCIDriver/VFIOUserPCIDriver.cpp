@@ -904,8 +904,10 @@ rollback:
 
 static kern_return_t
 vfio_user_unregister_client_dma_region(VFIOUserPCIDriverUserClient *client,
-                                       uint64_t iova)
+                                       uint64_t iova,
+                                       bool *outComplete)
 {
+    *outComplete = false;
     if (client == nullptr || client->ivars == nullptr) {
         return kIOReturnBadArgument;
     }
@@ -931,6 +933,7 @@ vfio_user_unregister_client_dma_region(VFIOUserPCIDriverUserClient *client,
                                           region->chunkCount);
 
         memset(region, 0, sizeof(*region));
+        *outComplete = releaseRet == kIOReturnSuccess;
         return kIOReturnSuccess;
     }
 
@@ -1904,8 +1907,19 @@ VFIOUserPCIDriverUserClient::ExternalMethod(uint64_t selector,
             return kIOReturnBadArgument;
         }
 
-        return vfio_user_unregister_client_dma_region(this,
-                                                      arguments->scalarInput[0]);
+        bool complete = false;
+        ret = vfio_user_unregister_client_dma_region(this,
+                                                     arguments->scalarInput[0],
+                                                     &complete);
+        /*
+         * Preserve the guest-visible result. QEMU can request a separate
+         * confirmation before reclaiming the host backing of this range.
+         */
+        if (arguments->scalarOutput != nullptr && arguments->scalarOutputCount >= 1) {
+            arguments->scalarOutput[0] = complete ? 1 : 0;
+            arguments->scalarOutputCount = 1;
+        }
+        return ret;
     }
 
     case kVFIOUserPCIDriverUserClientMethodProbeDMARegion: {

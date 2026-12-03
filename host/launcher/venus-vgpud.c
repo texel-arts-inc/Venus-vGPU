@@ -577,6 +577,9 @@ static bool boot(struct Runtime *rt, const struct GPU *selected, enum GPUProfile
         "-display", "none", "-monitor", "none", "-chardev", serial, "-serial", "chardev:console",
         "-kernel", kernel, "-initrd", initrd, "-dtb", dtb,
         "-append", cmdline,
+        /* The HVF reporting bottom half can stall NVK teardown. */
+        "-device", needs_swap ? "virtio-balloon-pci,addr=0x6,free-page-reporting=off,romfile=" :
+                                 "virtio-balloon-pci,addr=0x6,free-page-reporting=on,romfile=",
         "-device", "virtio-serial-pci,addr=0x9", "-chardev", guest_chardev, "-chardev", host_chardev,
         "-device", "virtserialport,chardev=venusport,name=" PM_PORT,
         "-device", "pcie-root-port,id=gpuport,bus=pcie.0,addr=0x3,slot=3,chassis=3,mem-reserve=32M,pref64-reserve=512M,bus-reserve=1",

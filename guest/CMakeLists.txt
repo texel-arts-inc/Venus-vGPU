@@ -164,15 +164,16 @@ set(linux_pm_patch "${PROJECT_SOURCE_DIR}/patches/linux/venus-drm-pm.patch")
 set(linux_nouveau_pm_patch "${PROJECT_SOURCE_DIR}/patches/linux/venus-nouveau-pm.patch")
 set(linux_nouveau_cache_patch "${PROJECT_SOURCE_DIR}/patches/linux/venus-nouveau-cacheable-pool.patch")
 set(linux_gsp_cleanup_patch "${PROJECT_SOURCE_DIR}/patches/linux/venus-gsp-dma-cleanup.patch")
+set(linux_page_reporting_patch "${PROJECT_SOURCE_DIR}/patches/linux/venus-page-reporting.patch")
 ExternalProject_Add(venus-linux-source
   ${linux_download}
   LIST_SEPARATOR "|"
   SOURCE_DIR "${linux_source}"
   PATCH_COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=<SOURCE_DIR>" "-DGIT=${GIT_EXECUTABLE}"
-    "-DPATCH_FILES=${linux_pm_patch}|${linux_nouveau_pm_patch}|${linux_gsp_cleanup_patch}|${linux_nouveau_cache_patch}" -P "${PROJECT_SOURCE_DIR}/cmake/ApplyPatches.cmake"
+    "-DPATCH_FILES=${linux_pm_patch}|${linux_page_reporting_patch}|${linux_nouveau_pm_patch}|${linux_gsp_cleanup_patch}|${linux_nouveau_cache_patch}" -P "${PROJECT_SOURCE_DIR}/cmake/ApplyPatches.cmake"
   CONFIGURE_COMMAND "" BUILD_COMMAND "" INSTALL_COMMAND "" EXCLUDE_FROM_ALL TRUE)
 set(linux_stamp "${guest_build}/venus-linux-source-prefix/src/venus-linux-source-stamp/venus-linux-source-patch")
-ExternalProject_Add_StepDependencies(venus-linux-source patch "${linux_pm_patch}" "${linux_nouveau_pm_patch}" "${linux_gsp_cleanup_patch}" "${linux_nouveau_cache_patch}"
+ExternalProject_Add_StepDependencies(venus-linux-source patch "${linux_pm_patch}" "${linux_page_reporting_patch}" "${linux_nouveau_pm_patch}" "${linux_gsp_cleanup_patch}" "${linux_nouveau_cache_patch}"
   "${PROJECT_SOURCE_DIR}/cmake/ApplyPatches.cmake")
 
 set(nvidia_archive "")

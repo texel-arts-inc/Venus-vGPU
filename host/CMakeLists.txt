@@ -140,7 +140,7 @@ else()
     set(qemu_build "${CMAKE_CURRENT_BINARY_DIR}/qemu-build")
     set(qemu_patches "${PROJECT_SOURCE_DIR}/patches/qemu")
     set(patch_series upstream-port.patch darwin-vfio-port.patch apple-vfio-bar-teardown.patch
-        darwin-ivshmem.patch qemu-vfio-pm.patch venus-headless.patch)
+        darwin-ivshmem.patch qemu-vfio-pm.patch venus-headless.patch hvf-balloon-reclaim.patch)
     file(GLOB pm_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/qemu/pm/*.[ch]")
     string(JOIN "|" patch_argument ${patch_series})
     string(JOIN "|" pm_argument ${pm_sources})
