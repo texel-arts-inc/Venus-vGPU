@@ -20,6 +20,7 @@ struct VenusPMController {
     void *opaque;
     enum Stage stage;
     struct VenusPMFrame transition;
+    bool prepare_pending;
     bool idle_pending;
     uintptr_t idle_token;
     bool sleep_pending;
@@ -81,6 +82,7 @@ static void host_event(void *opaque, enum VenusPMHostEvent event)
 
     if (event == VENUS_PM_HOST_CLIENTS_DRAINED && c->stage == DRAINING) {
         c->stage = SUSPENDING;
+        c->prepare_pending = true;
         if (!c->ops.guest_send(c->opaque, &c->transition)) {
             fault(c, "Unable to send Venus PREPARE to the guest.");
         }
@@ -177,6 +179,14 @@ void venus_pm_controller_guest(struct VenusPMController *c,
     if (frame->cookie != c->transition.cookie ||
         frame->transition != c->transition.transition) {
         return;
+    }
+    if (c->prepare_pending &&
+        (frame->opcode == VENUS_PM_QUIESCED || frame->opcode == VENUS_PM_FAILED)) {
+        c->prepare_pending = false;
+        /* The guest replies to PREPARE before it reads the queued ABORT. */
+        if (c->stage == RECOVERING) {
+            return;
+        }
     }
     if (c->stage == SUSPENDING && frame->opcode == VENUS_PM_QUIESCED &&
         venus_pm_host_quiesced(c->host, frame)) {
