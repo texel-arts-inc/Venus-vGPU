@@ -4,7 +4,7 @@ if(EXISTS "${SOURCE_DIR}/.git")
     execute_process(COMMAND "${GIT_TOOL}" rev-parse HEAD
         WORKING_DIRECTORY "${SOURCE_DIR}" OUTPUT_VARIABLE revision
         OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
-    if(NOT revision STREQUAL "005c61c0ef6f6ae615283440b4bb7be51b2c6ddd")
+    if(NOT revision STREQUAL "d82d183997549b1c62836a19621dad1cb48fbaf5")
         message(FATAL_ERROR "Unexpected QEMU source revision ${revision}")
     endif()
 endif()
