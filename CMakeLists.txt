@@ -14,7 +14,7 @@ option(VENUS_BUILD_DEMO "Build the Vulkan Cornell box" OFF)
 option(VENUS_BUILD_OLLAMA "Build a native macOS Ollama runner for Venus Vulkan" OFF)
 
 if(VENUS_BUILD_HOST)
-    set(VENUS_BUNDLE_VERSION "3" CACHE STRING "CFBundleVersion for the Venus app, framework, and DriverKit extension")
+    set(VENUS_BUNDLE_VERSION "4" CACHE STRING "CFBundleVersion for the Venus app, framework, and DriverKit extension")
     if(NOT APPLE)
         message(FATAL_ERROR "VENUS_BUILD_HOST requires macOS.")
     endif()

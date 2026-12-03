@@ -8,6 +8,16 @@ Mesa and the Mesa Venus developers
   Collabora and other Mesa contributors. See the pinned Mesa source and
   its licenses directory for the complete notices.
 
+Khronos Vulkan-Loader and native Vulkan driver contributors
+  The macOS package uses the Khronos Vulkan loader. Native ICD inputs can
+  include MoltenVK and its SPIR-V dependencies, LunarG's Mesa KosmicKrisp,
+  and Mesa Lavapipe with LLVM. See the package's OpenSourceLicenses folder
+  for build-specific source references and license texts.
+
+EDK2 and firmware contributors
+  See the QEMU firmware files and their notices in the package and the
+  firmware record in docs/PROVENANCE.md.
+
 Venus protocol and its contributors
   The driver-side protocol generator and templates come from the pinned
   Venus protocol repository. Its source files carry their original notices.
@@ -22,6 +32,11 @@ QEMU, UTM and Scott J. Goldman
   Scott Goldman's Apple Silicon PCI passthrough work. The host app and
   DriverKit extension also derive in part from that work. See QEMU's
   LICENSE, COPYING and COPYING.LIB, and the notices in individual files.
+
+AMD, Intel, Mesa, and linux-firmware contributors
+  The multi-vendor guest uses Mesa RADV, ANV, and NVK. Its firmware is supplied
+  by Fedora's GPU firmware packages. Exact source RPM records and firmware
+  notices are installed in OpenSourceLicenses/Guest-GPU.
 
 The Linux kernel community and Fedora contributors
   The guest uses Linux and packages from a Fedora aarch64 builder. The
@@ -54,6 +69,9 @@ Ollama and llama.cpp contributors
   dependency. See the respective upstream MIT licenses and the notices
   for dependencies in the staged lib/ollama directory.
 
-NVIDIA is credited for the optional NVIDIA GPU driver and firmware.
-Those artifacts are fetched from NVIDIA or supplied locally by the user
-under their own terms. They are separate from this source distribution.
+NVIDIA and the NVIDIA Linux open GPU kernel module contributors
+  The first-launch download guest contains signed NVIDIA open kernel
+  modules. Preserve their upstream copyright notices and license terms
+  with the binary release. Users obtain the matching proprietary
+  libraries and firmware separately under NVIDIA's driver agreement.
+  See docs/PROVENANCE.md.

@@ -1,4 +1,26 @@
-# RTX validation
+# Venus validation
+
+## Venus vGPU 1.1 local build
+
+The package audit covers signatures, native Vulkan enumeration and buffer
+fill/readback on all three native drivers on an Apple M5. A fixture verifies
+per-user device ordering. Local fixtures exercise two Thunderbolt
+device records, separate runtime sockets, cache locking, and installer
+migration and removal. A clean reinstall and simultaneous rendering on two
+physical eGPUs remain hardware checks for this build.
+
+## AMD and Intel guest build
+
+The 1.1 multi-vendor guest builds signed amdgpu, Xe, and NVIDIA module
+closures. The guest image contains the headless arm64 RADV and ANV ICDs
+and the GPU firmware. Inspection found no LLVM runtime or build tools.
+A launcher fixture exercised vendor selection, one read-only disk for
+AMD and Intel, Intel PCI ID selection, and the NVIDIA scratch and
+provisioning paths. The packaged macOS Vulkan drivers passed enumeration.
+Physical AMD and Intel rendering, disconnect, and performance still
+need testing.
+
+## Historical RTX reference
 
 These are targeted checks through the macOS Venus ICD, standalone QEMU,
 and the reference NVIDIA Linux guest. The reference card is an RTX 4000
