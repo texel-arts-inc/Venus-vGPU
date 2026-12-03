@@ -1813,9 +1813,11 @@
 +#endif
 --- /dev/null
 +++ b/src/virtio/vulkan/reverse_venus/rv_runtime.c
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,200 @@
++#define _DARWIN_C_SOURCE
 +#include "rv_runtime.h"
 +
++#include <dlfcn.h>
 +#include <errno.h>
 +#include <fcntl.h>
 +#include <pwd.h>
@@ -1832,10 +1834,28 @@
 +          (status->st_mode & 07777) == mode;
 +}
 +
++/* Each packaged Venus ICD has its own image and guest endpoint. */
++static const char *
++runtime_record(void)
++{
++   Dl_info image;
++   if (dladdr((const void *)runtime_record, &image) && image.dli_fname) {
++      const char *leaf = strrchr(image.dli_fname, '/');
++      leaf = leaf ? leaf + 1 : image.dli_fname;
++      if (!strcmp(leaf, "libVenus1.dylib"))
++         return "runtime.1";
++      if (!strcmp(leaf, "libVenus2.dylib"))
++         return "runtime.2";
++      if (!strcmp(leaf, "libVenus3.dylib"))
++         return "runtime.3";
++   }
++   return "runtime";
++}
++
 +static int
 +read_directory(int support, char directory[PATH_MAX])
 +{
-+   int fd = openat(support, "runtime", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
++   int fd = openat(support, runtime_record(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
 +   if (fd < 0)
 +      return errno;
 +   struct stat status;
@@ -1868,6 +1888,52 @@
 +   }
 +   close(fd);
 +   return error;
++}
++
++static int
++hex_digit(char c)
++{
++   if (c >= '0' && c <= '9')
++      return c - '0';
++   if (c >= 'a' && c <= 'f')
++      return c - 'a' + 10;
++   return -1;
++}
++
++static int
++read_gpu_identity(int runtime, struct rv_runtime_paths *paths)
++{
++   /* 32 lowercase hex digits, a space, the seven-character BDF, and LF. */
++   char bytes[42];
++   int fd = openat(runtime, "gpu.identity", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
++   if (fd < 0)
++      return errno;
++   struct stat status;
++   ssize_t size = -1;
++   if (!fstat(fd, &status) && owned_mode(&status, S_IFREG, 0600) &&
++       status.st_size == sizeof(bytes) - 1) {
++      do {
++         size = read(fd, bytes, sizeof(bytes));
++      } while (size < 0 && errno == EINTR);
++   }
++   close(fd);
++   if (size != sizeof(bytes) - 1 || bytes[32] != ' ' ||
++       bytes[35] != ':' || bytes[38] != '.' || bytes[40] != '\n')
++      return EINVAL;
++   for (size_t i = 0; i < sizeof(paths->gpu_uuid); i++) {
++      int hi = hex_digit(bytes[2 * i]);
++      int lo = hex_digit(bytes[2 * i + 1]);
++      if (hi < 0 || lo < 0)
++         return EINVAL;
++      paths->gpu_uuid[i] = (hi << 4) | lo;
++   }
++   for (size_t i = 33; i < 40; i++) {
++      if (i != 35 && i != 38 && hex_digit(bytes[i]) < 0)
++         return EINVAL;
++   }
++   memcpy(paths->gpu_address, bytes + 33, 7);
++   paths->gpu_address[7] = '\0';
++   return 0;
 +}
 +
 +static int
@@ -1910,6 +1976,7 @@
 +      error = EACCES;
 +   } else {
 +      paths->power[0] = '\0';
++      paths->gpu_address[0] = '\0';
 +      error = derive_path(runtime, directory, "doorbell.sock", paths->doorbell,
 +                          sizeof(paths->doorbell), true);
 +      if (!error)
@@ -1918,6 +1985,8 @@
 +      if (!error && derive_power)
 +         error = derive_path(runtime, directory, "venus-pm.sock", paths->power,
 +                             sizeof(paths->power), true);
++      if (!error && derive_power)
++         error = read_gpu_identity(runtime, paths);
 +   }
 +   close(runtime);
 +   return error;
@@ -1947,17 +2016,20 @@
 +}
 --- /dev/null
 +++ b/src/virtio/vulkan/reverse_venus/rv_runtime.h
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,19 @@
 +#ifndef RV_RUNTIME_H
 +#define RV_RUNTIME_H
 +
 +#include <limits.h>
 +#include <stdbool.h>
++#include <stdint.h>
 +
 +struct rv_runtime_paths {
 +   char doorbell[PATH_MAX];
 +   char pool[PATH_MAX];
 +   char power[PATH_MAX];
++   uint8_t gpu_uuid[16];
++   char gpu_address[8];
 +};
 +
 +int rv_runtime_resolve(struct rv_runtime_paths *paths, bool derive_power);
@@ -2756,7 +2828,7 @@
 +#endif /* VENUS_HW_H */
 --- /dev/null
 +++ b/src/virtio/vulkan/reverse_venus/vn_renderer_darwin_ivshmem.c
-@@ -0,0 +1,818 @@
+@@ -0,0 +1,823 @@
 +/* SPDX-License-Identifier: MIT */
 +#include "rv_pm.h"
 +#include "rv_runtime.h"
@@ -3515,6 +3587,11 @@
 +   darwin->base.info.has_timeline_sync = false;
 +   darwin->base.info.has_implicit_fencing = false;
 +   darwin->base.info.managed = managed;
++   if (managed) {
++      memcpy(darwin->base.info.id.gpu_uuid, paths.gpu_uuid, sizeof(paths.gpu_uuid));
++      memcpy(darwin->base.info.id.gpu_address, paths.gpu_address,
++             sizeof(paths.gpu_address));
++   }
 +   darwin->async_fences = managed || darwin_option("VENUS_ASYNC_FENCES", false);
 +   darwin->fence_epochs = managed || darwin_option("VENUS_FENCE_EPOCHS", false);
 +   darwin->pipeline_streams = managed || darwin_option("VENUS_PIPELINE_STREAMS", false);
@@ -4086,7 +4163,54 @@
                                 &instance->reply_shmem_pool, 1u << 20);
 --- a/src/virtio/vulkan/vn_physical_device.c
 +++ b/src/virtio/vulkan/vn_physical_device.c
-@@ -1186,19 +1186,25 @@
+@@ -493,6 +493,7 @@
+    blake3_hasher blake3_ctx;
+    uint8_t blake3[BLAKE3_KEY_LEN];
+ 
++   const struct vn_renderer *renderer = physical_dev->instance->renderer;
+    static_assert(VK_UUID_SIZE <= BLAKE3_KEY_LEN, "");
+ 
+    _mesa_blake3_init(&blake3_ctx);
+@@ -505,6 +506,10 @@
+    _mesa_blake3_init(&blake3_ctx);
+    _mesa_blake3_update(&blake3_ctx, &props->vendorID, sizeof(props->vendorID));
+    _mesa_blake3_update(&blake3_ctx, &props->deviceID, sizeof(props->deviceID));
++   if (renderer->info.id.gpu_address[0]) {
++      _mesa_blake3_update(&blake3_ctx, renderer->info.id.gpu_uuid,
++                          sizeof(renderer->info.id.gpu_uuid));
++   }
+    _mesa_blake3_final(&blake3_ctx, blake3);
+ 
+    memcpy(props->deviceUUID, blake3, VK_UUID_SIZE);
+@@ -516,7 +521,6 @@
+ 
+    memcpy(props->driverUUID, blake3, VK_UUID_SIZE);
+ 
+-   const struct vn_renderer *renderer = physical_dev->instance->renderer;
+    if (renderer->info.id.has_luid) {
+       props->deviceLUIDValid = true;
+       props->deviceNodeMask = renderer->info.id.node_mask;
+@@ -571,11 +575,14 @@
+    physical_dev->wa_min_fb_align = strstr(props->deviceName, "JSL") ? 128 : 1;
+ 
+    char device_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+-   int device_name_len = snprintf(device_name, sizeof(device_name),
+-                                  "Virtio-GPU Venus (%s)", props->deviceName);
+-   if (device_name_len >= VK_MAX_PHYSICAL_DEVICE_NAME_SIZE) {
+-      memcpy(device_name + VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 5, "...)", 4);
+-      device_name_len = VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 1;
++   const char *address = instance->renderer->info.id.gpu_address;
++   if (address[0]) {
++      const int model_capacity = sizeof(device_name) - sizeof("Virtio-GPU Venus () []") - strlen(address);
++      snprintf(device_name, sizeof(device_name), "Virtio-GPU Venus (%.*s) [%s]",
++               model_capacity, props->deviceName, address);
++   } else if (snprintf(device_name, sizeof(device_name), "Virtio-GPU Venus (%s)",
++                       props->deviceName) >= sizeof(device_name)) {
++      memcpy(device_name + sizeof(device_name) - 5, "...)", 4);
+    }
+    snprintf(props->deviceName, sizeof(props->deviceName),
+             "%s", (strlen(instance->drirc.debug.force_vk_devicename) > 0) ?
+@@ -1186,19 +1193,25 @@
  #endif /* VK_USE_PLATFORM_ANDROID_KHR */
  
  #ifdef VN_USE_WSI_PLATFORM
@@ -4224,7 +4348,16 @@
  };
  
  struct vn_renderer_info {
-@@ -69,6 +70,10 @@
+@@ -62,6 +63,8 @@
+       bool has_luid;
+       uint32_t node_mask;
+       uint8_t luid[VK_LUID_SIZE];
++      uint8_t gpu_uuid[VK_UUID_SIZE];
++      char gpu_address[8];
+    } id;
+ 
+    bool has_dma_buf_import;
+@@ -69,6 +72,10 @@
     bool has_timeline_sync;
     bool has_implicit_fencing;
     bool has_guest_vram;
@@ -4235,7 +4368,7 @@
  
     uint32_t max_timeline_count;
  
-@@ -102,6 +107,8 @@
+@@ -102,6 +109,8 @@
     struct vn_renderer_sync *const *syncs;
     const uint64_t *sync_values;
     uint32_t sync_count;
@@ -4244,7 +4377,7 @@
  };
  
  struct vn_renderer_wait {
-@@ -116,6 +123,9 @@
+@@ -116,6 +125,9 @@
  struct vn_renderer_ops {
     void (*destroy)(struct vn_renderer *renderer,
                     const VkAllocationCallbacks *alloc);
@@ -4254,7 +4387,7 @@
  
     VkResult (*submit)(struct vn_renderer *renderer,
                        const struct vn_renderer_submit_batch *batch);
-@@ -225,12 +235,23 @@
+@@ -225,12 +237,23 @@
                           const VkAllocationCallbacks *alloc,
                           struct vn_renderer **renderer);
  
@@ -4279,7 +4412,7 @@
     VkResult result;
     if (VN_DEBUG(VTEST)) {
        result = vn_renderer_create_vtest(instance, alloc, renderer);
-@@ -268,6 +289,12 @@
+@@ -268,6 +291,12 @@
     return renderer->ops.wait(renderer, wait);
  }
  

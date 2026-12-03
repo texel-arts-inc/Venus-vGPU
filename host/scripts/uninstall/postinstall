@@ -1,0 +1,64 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+set -eu
+
+app_id=com.texel-arts.venus-vgpu
+app='/Applications/Venus vGPU Settings.app'
+framework=/Library/Frameworks/Venus.framework
+
+fail() {
+    printf 'Venus uninstall: %s\n' "$1" >&2
+    exit 1
+}
+
+[ "$(id -u)" -eq 0 ] || fail "Run this package with macOS Installer."
+[ "${3:-}" = / ] || fail "Select the current startup disk."
+[ ! -L /Applications ] && [ ! -L /Library ] && [ ! -L /Library/Frameworks ] ||
+    fail "An installation directory is a symbolic link."
+
+processes=$(/bin/ps -axww -o comm=) || fail "Could not check the Venus runtime."
+if printf '%s\n' "$processes" | /usr/bin/grep -Eq     '^/Applications/(Venus|Venus vGPU Settings)[.]app/Contents/Helpers/(venus-vgpud|qemu-system-aarch64-vfio|ivshmem-server)[[:space:]]*$'; then
+    fail "Stop Venus before uninstalling."
+fi
+
+extensions=$(/usr/bin/systemextensionsctl list) || fail "Could not check the Venus driver."
+if printf '%s\n' "$extensions" |
+    /usr/bin/awk -F '\t' -v driver="$app_id.driver (" '
+        index($0, driver) && ($1 == "*" || $2 == "*" || /waiting for uninstall on reboot/) { pending = 1 }
+        END { exit !pending }
+    '; then
+    fail "Finish deactivating the Venus driver before uninstalling."
+fi
+
+check_bundle() {
+    bundle=$1
+    metadata=$2
+    expected=$3
+    if [ ! -e "$bundle" ] && [ ! -L "$bundle" ]; then
+        return
+    fi
+    [ -d "$bundle" ] && [ ! -L "$bundle" ] ||
+        fail "Unexpected installation path: $bundle"
+    actual=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$metadata") ||
+        fail "Could not validate $bundle"
+    [ "$actual" = "$expected" ] || fail "Unexpected bundle identifier at $bundle"
+}
+
+check_bundle "$app" "$app/Contents/Info.plist" "$app_id"
+check_bundle "$framework" "$framework/Versions/A/Resources/Info.plist" "$app_id.framework"
+# The cache lives in the signed-in user's home. Remove it with that user's permissions.
+console_uid=$(/usr/bin/stat -f %u /dev/console) || fail "Could not identify the signed-in user."
+if [ "$console_uid" -ge 500 ]; then
+    /usr/bin/sudo -n -H -u "#$console_uid" /bin/sh -eu -c '
+        library=$HOME/Library
+        support="$library/Application Support"
+        cache="$support/Venus vGPU"
+        [ ! -L "$library" ] && [ ! -L "$support" ] && [ ! -L "$cache" ] || exit 1
+        /bin/rm -f -- "$cache/nvidia-driver.raw" "$cache/nvidia-driver.accepted"
+    ' || fail "Could not remove the signed-in user’s NVIDIA driver cache."
+fi
+
+/bin/rm -rf -- "$app" "$framework"
+if /usr/sbin/pkgutil --pkg-info "$app_id" >/dev/null 2>&1; then
+    /usr/sbin/pkgutil --forget "$app_id"
+fi

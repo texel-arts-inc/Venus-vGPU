@@ -1,3 +1,4 @@
+#include <CommonCrypto/CommonDigest.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <errno.h>
@@ -22,6 +23,7 @@
 #include "libfdt.h"
 
 #define RESOURCES "/Library/Frameworks/Venus.framework/Resources/MicroVM"
+#define GPU_SLOTS 4
 #define PM_PORT "com.texel-arts.venus-vgpu.pm"
 #define POOL_SIZE (INT64_C(1536) << 20)
 
@@ -37,6 +39,7 @@ struct Runtime {
     char qemu_log[128];
     char doorbell[108];
     char pm_socket[108];
+    unsigned slot;
     pid_t server;
     pid_t qemu;
 };
@@ -114,34 +117,68 @@ static bool has_user_client(io_service_t service)
     return busy;
 }
 
-static bool find_gpu(unsigned bdf[3])
+struct GPU {
+    unsigned bdf[3];
+    uint32_t vendor;
+    uint32_t device;
+    bool busy;
+    io_string_t registry_path;
+};
+
+static bool parse_bdf(const char *text, unsigned bdf[3])
+{
+    char trailing;
+    return (sscanf(text, "%2x:%2x.%1x%c", bdf, bdf + 1, bdf + 2, &trailing) == 3 ||
+            sscanf(text, "%2x:%2x:%1x%c", bdf, bdf + 1, bdf + 2, &trailing) == 3) &&
+           bdf[0] <= 255 && bdf[1] <= 31 && bdf[2] <= 7;
+}
+
+static uint32_t pci_id(io_registry_entry_t pci, CFStringRef key)
+{
+    CFTypeRef value = IORegistryEntryCreateCFProperty(pci, key, NULL, 0);
+    uint32_t result = 0;
+    if (value && CFGetTypeID(value) == CFDataGetTypeID() &&
+        CFDataGetLength((CFDataRef)value) == sizeof(result)) {
+        CFDataGetBytes((CFDataRef)value, CFRangeMake(0, sizeof(result)), (UInt8 *)&result);
+    }
+    if (value) {
+        CFRelease(value);
+    }
+    return result;
+}
+
+static bool list_gpus(const unsigned *requested, struct GPU *selected)
 {
     io_iterator_t services;
     if (IOServiceGetMatchingServices(kIOMainPortDefault,
           IOServiceNameMatching("VFIOUserPCIDriver"), &services) != KERN_SUCCESS) {
         return false;
     }
-    unsigned matches = 0;
-    bool busy = false;
+    bool found = false;
     io_service_t service;
     while ((service = IOIteratorNext(services))) {
         io_registry_entry_t pci;
-        /* The Venus extension matches tunnelled PCI display controllers. */
         if (is_venus_driver(service) &&
             IORegistryEntryGetParentEntry(service, kIOServicePlane, &pci) == KERN_SUCCESS) {
-            CFTypeRef value = IORegistryEntryCreateCFProperty(pci, CFSTR("pcidebug"),
-                                                             NULL, 0);
-            char text[48], trailing;
-            unsigned bus, device, function;
+            CFTypeRef value = IORegistryEntryCreateCFProperty(pci, CFSTR("pcidebug"), NULL, 0);
+            char text[48];
+            struct GPU gpu = {0};
             if (value && CFGetTypeID(value) == CFStringGetTypeID() &&
                 CFStringGetCString((CFStringRef)value, text, sizeof(text), kCFStringEncodingASCII) &&
-                sscanf(text, "%x:%x:%x%c", &bus, &device, &function, &trailing) == 3 &&
-                bus <= 255 && device <= 31 && function <= 7) {
-                bdf[0] = bus;
-                bdf[1] = device;
-                bdf[2] = function;
-                matches++;
-                busy |= has_user_client(service);
+                parse_bdf(text, gpu.bdf)) {
+                gpu.vendor = pci_id(pci, CFSTR("vendor-id"));
+                gpu.device = pci_id(pci, CFSTR("device-id"));
+                gpu.busy = has_user_client(service);
+                if (!selected) {
+                    printf("%02x:%02x.%x\t%04x\t%04x\t%s\n", gpu.bdf[0], gpu.bdf[1], gpu.bdf[2],
+                           gpu.vendor, gpu.device, gpu.busy ? "busy" : "idle");
+                } else if (!memcmp(requested, gpu.bdf, sizeof(gpu.bdf))) {
+                    if (IORegistryEntryGetPath(pci, kIOServicePlane, gpu.registry_path) ==
+                        KERN_SUCCESS && gpu.registry_path[0]) {
+                        *selected = gpu;
+                        found = true;
+                    }
+                }
             }
             if (value) {
                 CFRelease(value);
@@ -149,20 +186,12 @@ static bool find_gpu(unsigned bdf[3])
             IOObjectRelease(pci);
         }
         IOObjectRelease(service);
+        if (found) {
+            break;
+        }
     }
     IOObjectRelease(services);
-    if (matches != 1) {
-        fputs(matches ? "More than one external GPU is attached to the Venus driver.\n" :
-                        "No external GPU with a PCI address is attached to the Venus driver.\n",
-              stderr);
-        return false;
-    }
-    if (busy) {
-        fputs("The external GPU already has a DriverKit client. Close that VM first.\n",
-              stderr);
-        return false;
-    }
-    return true;
+    return selected ? found : true;
 }
 
 static pid_t spawn(const char *path, char *const args[], const char *log)
@@ -207,10 +236,9 @@ static bool ready_socket(const char *path)
     return lstat(path, &st) == 0 && S_ISSOCK(st.st_mode) && st.st_uid == geteuid();
 }
 
-static bool guest_ready(const char *path, bool enforcing)
+static bool guest_ready(const char *path)
 {
-    const char *marker = enforcing ? "VENUS MICROVM READY enforcing=1" :
-                                      "VENUS MICROVM READY";
+    const char marker[] = "VENUS MICROVM READY enforcing=1 gpu=";
     FILE *file = fopen(path, "r");
     if (!file) {
         return false;
@@ -218,7 +246,7 @@ static bool guest_ready(const char *path, bool enforcing)
     char line[512];
     bool ready = false;
     while (fgets(line, sizeof(line), file)) {
-        if (!strncmp(line, marker, strlen(marker))) {
+        if (!strncmp(line, marker, sizeof(marker) - 1)) {
             ready = true;
             break;
         }
@@ -260,8 +288,30 @@ done:
     return ok;
 }
 
-static bool publish(struct Runtime *rt)
+static bool publish(struct Runtime *rt, const struct GPU *gpu)
 {
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    char id[32 + 1];
+    char path[PATH_MAX], identity[42];
+    CC_SHA256(gpu->registry_path, (CC_LONG)strlen(gpu->registry_path), digest);
+    for (size_t i = 0; i < 16; i++) {
+        snprintf(id + 2 * i, 3, "%02x", digest[i]);
+    }
+    int size = snprintf(identity, sizeof(identity), "%s %02x:%02x.%x\n",
+                        id, gpu->bdf[0], gpu->bdf[1], gpu->bdf[2]);
+    if (size != (int)sizeof(identity) - 1 || !PATH_TO(path, rt->dir, "gpu.identity")) {
+        return false;
+    }
+    int identity_fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (identity_fd < 0) {
+        return false;
+    }
+    bool identity_written = append_all(identity_fd, identity, (size_t)size);
+    close(identity_fd);
+    if (!identity_written) {
+        return false;
+    }
+
     char temporary[PATH_MAX], record[80];
     if (!PATH_TO(temporary, rt->appdir, "runtime.XXXXXX")) {
         return false;
@@ -314,8 +364,11 @@ static void clean_runtime(struct Runtime *rt)
             usleep(250000);
         }
         if (!exited(&rt->qemu)) {
-            fprintf(stderr, "QEMU did not stop. Preserved its resources at %s.\n", rt->dir);
-            return;
+            fprintf(stderr, "QEMU has not released the GPU. Keep its enclosure connected. Waiting at %s.\n", rt->dir);
+            /* Retain the slot, GPU, and cache locks until QEMU closes the device. */
+            while (!exited(&rt->qemu)) {
+                usleep(250000);
+            }
         }
     }
     if (!exited(&rt->server)) {
@@ -323,15 +376,20 @@ static void clean_runtime(struct Runtime *rt)
         waitpid(rt->server, NULL, 0);
     }
     char path[PATH_MAX];
-    if (PATH_TO(path, rt->appdir, "last-guest.log")) {
+    char guest_name[32] = "last-guest.log", qemu_name[32] = "last-qemu.log";
+    if (rt->slot) {
+        snprintf(guest_name, sizeof(guest_name), "last-guest.%u.log", rt->slot);
+        snprintf(qemu_name, sizeof(qemu_name), "last-qemu.%u.log", rt->slot);
+    }
+    if (PATH_TO(path, rt->appdir, guest_name)) {
         rename(rt->console_log, path);
     }
-    if (PATH_TO(path, rt->appdir, "last-qemu.log")) {
+    if (PATH_TO(path, rt->appdir, qemu_name)) {
         rename(rt->qemu_log, path);
     }
     const char *files[] = { "pool.ram", "pool.dtb", "vram.qcow2", "doorbell.sock",
                            "doorbell.sock.lock", "pm-link.sock", "venus-pm.sock",
-                           "console.sock" };
+                           "console.sock", "runtime-root.qcow2", "nvidia-driver.raw", "gpu.identity" };
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
         if (PATH_TO(path, rt->dir, files[i])) {
             unlink(path);
@@ -340,13 +398,14 @@ static void clean_runtime(struct Runtime *rt)
     rmdir(rt->dir);
 }
 
-static bool boot(struct Runtime *rt, const char *resources, const unsigned bdf[3],
-                 bool enforcing)
+static bool boot(struct Runtime *rt, const unsigned bdf[3])
 {
     char helper[PATH_MAX], helpers[PATH_MAX], qemu_path[PATH_MAX];
     char image_tool[PATH_MAX], doorbell_server[PATH_MAX], qemu_data[PATH_MAX];
     char kernel[PATH_MAX], initrd[PATH_MAX], base[PATH_MAX], template[PATH_MAX];
     char root[PATH_MAX], root_drive[PATH_MAX + 64];
+    char manifest[PATH_MAX], archive[PATH_MAX], archive_link[PATH_MAX];
+    char runtime_root[PATH_MAX], nvidia_drive[PATH_MAX + 64];
     char pool[128], dtb[128], scratch[128], link[128];
     uint32_t helper_size = sizeof(helper);
     if (_NSGetExecutablePath(helper, &helper_size) ||
@@ -364,28 +423,49 @@ static bool boot(struct Runtime *rt, const char *resources, const unsigned bdf[3
         fputs("The bundled QEMU runtime is incomplete. Reinstall Venus vGPU.\n", stderr);
         return false;
     }
-    if (!PATH_TO(kernel, resources, "Image") ||
-        !PATH_TO(initrd, resources, "guest.initrd") ||
-        !PATH_TO(base, resources, "base.dtb") ||
-        !PATH_TO(template, resources, "vram.qcow2") ||
-        !PATH_TO(root, resources, "venus-root.qcow2") ||
+    if (!PATH_TO(kernel, RESOURCES, "Image") ||
+        !PATH_TO(initrd, RESOURCES, "guest.initrd") ||
+        !PATH_TO(base, RESOURCES, "base.dtb") ||
+        !PATH_TO(template, RESOURCES, "vram.qcow2") ||
+        !PATH_TO(root, RESOURCES, "venus-root.qcow2") ||
         !PATH_TO(pool, rt->dir, "pool.ram") ||
         !PATH_TO(dtb, rt->dir, "pool.dtb") ||
         !PATH_TO(scratch, rt->dir, "vram.qcow2") ||
         !PATH_TO(link, rt->dir, "pm-link.sock") ||
-        access(kernel, R_OK) || access(initrd, R_OK) || access(template, R_OK) ||
+        access(kernel, R_OK) || access(initrd, R_OK) || access(template, R_OK) || access(root, R_OK) ||
         !prepare_ram(pool, base, dtb)) {
         fputs("Cannot prepare the bundled microVM kernel, guest or RAM.\n", stderr);
         return false;
     }
-    char *img[] = { image_tool, "create", "-q", "-f", "qcow2",
-                    "-F", "qcow2", "-b", template, scratch, NULL };
-    int status;
-    pid_t disk = spawn(img[0], img, rt->qemu_log);
-    if (disk <= 0 || waitpid(disk, &status, 0) != disk ||
-        !WIFEXITED(status) || WEXITSTATUS(status)) {
-        fputs("Cannot create the microVM VRAM scratch disk.\n", stderr);
+    const char *boot_root = root;
+    if (!PATH_TO(manifest, RESOURCES, "nvidia-driver.json")) {
         return false;
+    }
+    bool provision_nvidia = access(manifest, F_OK) == 0;
+    if (provision_nvidia) {
+        struct stat info;
+        if (!PATH_TO(archive, rt->appdir, "nvidia-driver.raw") ||
+            !PATH_TO(archive_link, rt->dir, "nvidia-driver.raw") ||
+            !PATH_TO(runtime_root, rt->dir, "runtime-root.qcow2") ||
+            stat(archive, &info) || !S_ISREG(info.st_mode) || info.st_uid != geteuid() ||
+            info.st_size <= 0 || info.st_size % 512 || symlink(archive, archive_link)) {
+            fputs("Download the NVIDIA driver in Venus vGPU Settings before starting the VM.\n", stderr);
+            return false;
+        }
+        boot_root = runtime_root;
+    }
+    const char *backings[] = { template, root };
+    const char *overlays[] = { scratch, boot_root };
+    for (int i = 0; i < (provision_nvidia ? 2 : 1); i++) {
+        char *img[] = { image_tool, "create", "-q", "-f", "qcow2", "-F", "qcow2",
+                        "-b", (char *)backings[i], (char *)overlays[i], NULL };
+        int status;
+        pid_t disk = spawn(img[0], img, rt->qemu_log);
+        if (disk <= 0 || waitpid(disk, &status, 0) != disk ||
+            !WIFEXITED(status) || WEXITSTATUS(status)) {
+            fputs("Cannot create a microVM scratch disk.\n", stderr);
+            return false;
+        }
     }
     char *server[] = { doorbell_server, "-F", "-S", rt->doorbell,
                        "-m", rt->dir, "-l", "32M", "-n", "1", NULL };
@@ -405,7 +485,12 @@ static bool boot(struct Runtime *rt, const char *resources, const unsigned bdf[3
     char serial[360], ivshmem[240], gpu[400], dma[240];
     snprintf(memory, sizeof(memory), "memory-backend-file,id=pool,size=1536M,mem-path=%s,share=on", pool);
     snprintf(drive, sizeof(drive), "file=%s,if=none,id=vram,format=qcow2", scratch);
-    snprintf(root_drive, sizeof(root_drive), "file=%s,if=none,id=venusroot,format=qcow2,readonly=on", root);
+    snprintf(root_drive, sizeof(root_drive), "file=%s,if=none,id=venusroot,format=qcow2,readonly=%s",
+             boot_root, provision_nvidia ? "off" : "on");
+    if (provision_nvidia) {
+        snprintf(nvidia_drive, sizeof(nvidia_drive), "file=%s,if=none,id=nvidiaarchive,format=raw,readonly=on",
+                 archive_link);
+    }
     snprintf(guest_chardev, sizeof(guest_chardev), "socket,id=venusport,path=%s,server=on,wait=off", link);
     snprintf(host_chardev, sizeof(host_chardev), "socket,id=venushost,path=%s,server=off", link);
     snprintf(serial, sizeof(serial), "socket,id=console,path=%s,server=on,wait=off,logfile=%s", rt->console, rt->console_log);
@@ -421,9 +506,7 @@ static bool boot(struct Runtime *rt, const char *resources, const unsigned bdf[3
         "-numa", "node,nodeid=0,cpus=0-1,memdev=ram0", "-numa", "node,nodeid=1,memdev=pool",
         "-display", "none", "-monitor", "none", "-chardev", serial, "-serial", "chardev:console",
         "-kernel", kernel, "-initrd", initrd, "-dtb", dtb,
-        "-append", enforcing ?
-            "console=ttyAMA0,115200n8 rdinit=/init enforcing=1 module.sig_enforce=1 pci=hpmmiosize=32M,hpmmioprefsize=512M" :
-            "console=ttyAMA0,115200n8 rdinit=/init pci=hpmmiosize=32M,hpmmioprefsize=512M",
+        "-append", "console=ttyAMA0,115200n8 rdinit=/init enforcing=1 module.sig_enforce=1 pci=hpmmiosize=32M,hpmmioprefsize=512M",
         "-drive", drive, "-device", "virtio-blk-pci,drive=vram,addr=0x8",
         "-device", "virtio-serial-pci,addr=0x9", "-chardev", guest_chardev, "-chardev", host_chardev,
         "-device", "virtserialport,chardev=venusport,name=" PM_PORT,
@@ -431,8 +514,10 @@ static bool boot(struct Runtime *rt, const char *resources, const unsigned bdf[3
         "-device", "pcie-root-port,id=dmaport,bus=pcie.0,addr=0x4,slot=4,chassis=4,mem-reserve=8M",
         "-chardev", ivshmem, "-device", "ivshmem-doorbell,chardev=ivshmem,vectors=1,ioeventfd=off,addr=0x5",
         "-device", gpu, "-device", dma,
-        enforcing ? "-drive" : NULL, root_drive, "-device",
-        "virtio-blk-pci,drive=venusroot,addr=0xa", NULL,
+        "-drive", root_drive, "-device",
+        "virtio-blk-pci,drive=venusroot,addr=0xa",
+        provision_nvidia ? "-drive" : NULL, nvidia_drive, "-device",
+        "virtio-blk-pci,drive=nvidiaarchive,addr=0xb", NULL,
     };
     rt->qemu = spawn(qemu[0], qemu, rt->qemu_log);
     return rt->qemu > 0;
@@ -440,33 +525,41 @@ static bool boot(struct Runtime *rt, const char *resources, const unsigned bdf[3
 
 int main(int argc, char **argv)
 {
-    bool probe = argc == 2 && !strcmp(argv[1], "--probe");
-    const char *resources = RESOURCES;
-    if (argc == 3 && !strcmp(argv[1], "--resources")) {
-        resources = argv[2];
-    } else if (argc != 1 && !probe) {
+    if (argc == 2 && !strcmp(argv[1], "--list-gpus")) {
+        return list_gpus(NULL, NULL) ? 0 : 1;
+    }
+    bool probe = argc == 3 && !strcmp(argv[1], "--probe");
+    bool launch = argc == 5 && !strcmp(argv[1], "--gpu") && !strcmp(argv[3], "--slot");
+    unsigned address[3];
+    if ((!probe && !launch) || !parse_bdf(argv[2], address) ||
+        (launch && (strlen(argv[4]) != 1 || argv[4][0] < '0' || argv[4][0] >= '0' + GPU_SLOTS))) {
         return 2;
     }
-    unsigned bdf[3];
-    if (!find_gpu(bdf)) {
+    struct GPU gpu;
+    if (!list_gpus(address, &gpu) || gpu.busy) {
+        fputs("The requested Venus GPU is unavailable or in use.\n", stderr);
         return 1;
     }
     if (probe) {
-        printf("Available Venus GPU: %02x:%02x.%x\n", bdf[0], bdf[1], bdf[2]);
+        printf("Available Venus GPU: %02x:%02x.%x\n", gpu.bdf[0], gpu.bdf[1], gpu.bdf[2]);
         return 0;
     }
-    char root[PATH_MAX];
-    if (!PATH_TO(root, resources, "venus-root.qcow2")) {
-        return 1;
-    }
-    bool enforcing = access(root, R_OK) == 0;
-    if (argc == 1 && !enforcing) {
-        fputs("The enforcing Venus guest image is missing. Reinstall Venus vGPU.\n", stderr);
+    unsigned slot = (unsigned)(argv[4][0] - '0');
+    char manifest[PATH_MAX];
+    if (!PATH_TO(manifest, RESOURCES, "nvidia-driver.json") ||
+        (access(manifest, F_OK) == 0 && gpu.vendor != 0x10de)) {
+        fputs("This guest image requires an NVIDIA GPU.\n", stderr);
         return 1;
     }
     struct passwd *user = getpwuid(geteuid());
-    struct Runtime rt = { .dir = "/private/tmp/venus-vgpu.XXXXXX" };
-    char support[PATH_MAX], lock[PATH_MAX];
+    struct Runtime rt = { .dir = "/private/tmp/venus-vgpu.XXXXXX", .slot = slot };
+    char support[PATH_MAX], lock[PATH_MAX], slot_lock[PATH_MAX], gpu_lock[PATH_MAX];
+    char record[16] = "runtime", lock_name[24], gpu_lock_name[24];
+    if (slot) {
+        snprintf(record, sizeof(record), "runtime.%u", slot);
+    }
+    snprintf(lock_name, sizeof(lock_name), "manager.%u.lock", slot);
+    snprintf(gpu_lock_name, sizeof(gpu_lock_name), "gpu-%02x-%02x-%x.lock", gpu.bdf[0], gpu.bdf[1], gpu.bdf[2]);
     umask(077);
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
@@ -476,13 +569,18 @@ int main(int argc, char **argv)
         !PATH_TO(rt.appdir, support, "Venus vGPU") ||
         (mkdir(rt.appdir, 0700) && errno != EEXIST) || !owned_directory(rt.appdir) ||
         !PATH_TO(lock, rt.appdir, "manager.lock") ||
-        !PATH_TO(rt.pointer, rt.appdir, "runtime")) {
+        !PATH_TO(slot_lock, rt.appdir, lock_name) ||
+        !PATH_TO(gpu_lock, rt.appdir, gpu_lock_name) ||
+        !PATH_TO(rt.pointer, rt.appdir, record)) {
         fputs("Cannot create the private Venus vGPU support directory.\n", stderr);
         return 1;
     }
     int fd = open(lock, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB)) {
-        fputs("A Venus vGPU manager is already running or its lock is unavailable.\n", stderr);
+    int slot_fd = open(slot_lock, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int gpu_fd = open(gpu_lock, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0 || slot_fd < 0 || gpu_fd < 0 || flock(fd, LOCK_SH | LOCK_NB) ||
+        flock(slot_fd, LOCK_EX | LOCK_NB) || flock(gpu_fd, LOCK_EX | LOCK_NB)) {
+        fputs("The Venus runtime slot or driver cache is in use.\n", stderr);
         return 1;
     }
     if (!mkdtemp(rt.dir) ||
@@ -497,11 +595,11 @@ int main(int argc, char **argv)
     unlink(rt.pointer);
     puts("Starting the Venus microVM…");
     bool ready = false;
-    if (boot(&rt, resources, bdf, enforcing)) {
+    if (boot(&rt, gpu.bdf)) {
         for (int i = 0; i < 900 && !stopping &&
              !exited(&rt.qemu) && !exited(&rt.server); i++) {
-            if (ready_socket(rt.pm_socket) && guest_ready(rt.console_log, enforcing)) {
-                ready = publish(&rt);
+            if (ready_socket(rt.pm_socket) && guest_ready(rt.console_log)) {
+                ready = publish(&rt, &gpu);
                 break;
             }
             usleep(100000);
@@ -514,11 +612,13 @@ int main(int argc, char **argv)
         }
     }
     if (!stopping) {
-        fprintf(stderr, "%s. See %s/last-guest.log and last-qemu.log.\n",
+        fprintf(stderr, "%s. See the matching guest and QEMU logs in %s.\n",
                 ready ? "Venus microVM exited unexpectedly" : "Venus renderer did not become ready",
                 rt.appdir);
     }
     clean_runtime(&rt);
+    close(gpu_fd);
+    close(slot_fd);
     close(fd);
     return stopping ? 0 : 1;
 }

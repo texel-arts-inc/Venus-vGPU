@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-"""Assemble, sign and package Venus.app and Venus.framework."""
+"""Assemble, sign and package Venus vGPU Settings.app and Venus.framework."""
 
 import argparse
+import json
 import os
 import plistlib
 import shutil
 import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from stage_qemu import QEMU_HELPER, command, command_output, stage_qemu
+from stage_qemu import APP_BUNDLE, QEMU_HELPER, command, command_output, stage_qemu
 
 
 GUEST_ARTIFACTS = ("Image", "guest.initrd", "vram.qcow2", "venus-root.qcow2")
@@ -68,8 +70,78 @@ def create_dtb(contents, guest_resources, input_dtb):
             raise ValueError(f"Invalid QEMU device tree: {dtb}")
 
 
+def build_uninstaller(args, output):
+    scripts = Path(__file__).resolve().parent
+    identifier = args.identifier + ".uninstall"
+    with tempfile.TemporaryDirectory(prefix="venus-uninstall-", dir=output.parent) as temp:
+        work = Path(temp)
+        component = work / "RemovalPayload.pkg"
+        command("/usr/bin/pkgbuild", "--nopayload", "--scripts", scripts / "uninstall",
+                "--identifier", identifier, "--version", args.version, component)
+
+        document = ET.Element("installer-gui-script", {"minSpecVersion": "2"})
+        ET.SubElement(document, "title").text = "Venus vGPU Removal"
+        ET.SubElement(document, "welcome", {"file": "Welcome.rtf", "mime-type": "text/rtf"})
+        ET.SubElement(document, "conclusion", {"file": "Conclusion.rtf", "mime-type": "text/rtf"})
+        ET.SubElement(document, "options", {"customize": "always", "hostArchitectures": "arm64"})
+        ET.SubElement(document, "domains", {"enable_localSystem": "true", "enable_anywhere": "false",
+                                            "enable_currentUserHome": "false"})
+        outline = ET.SubElement(document, "choices-outline")
+        ET.SubElement(outline, "line", {"choice": "remove"})
+        choice = ET.SubElement(document, "choice", {
+            "id": "remove", "title": "Remove Venus vGPU",
+            "description": "Remove Venus and the signed-in user's downloaded NVIDIA driver.",
+        })
+        ET.SubElement(choice, "pkg-ref", {"id": identifier})
+        ET.SubElement(document, "pkg-ref", {"id": identifier, "version": args.version}).text = component.name
+        distribution = work / "Distribution"
+        ET.ElementTree(document).write(distribution, encoding="utf-8", xml_declaration=True)
+        productbuild = ["/usr/bin/productbuild", "--distribution", distribution, "--package-path", work,
+                        "--resources", scripts / "uninstall-ui"]
+        if args.installer_identity:
+            productbuild += ["--sign", args.installer_identity]
+        command(*productbuild, output)
+
+
+def stage_icds(framework, args, licenses):
+    version = framework / "Versions/A"
+    manifests = version / "Resources/icd.d"
+    libraries = version / "Frameworks"
+    libraries.mkdir()
+    venus_manifest = json.loads((manifests / "Venus_icd.json").read_text())
+
+    for slot in range(1, 4):
+        name = f"libVenus{slot}.dylib"
+        image = libraries / name
+        shutil.copy2(version / "Venus", image)
+        codesign(image, args.identity)
+        venus_manifest["ICD"]["library_path"] = f"../../Frameworks/{name}"
+        (manifests / f"Venus{slot}_icd.json").write_text(json.dumps(venus_manifest, indent=2) + "\n")
+
+    if args.native_icds:
+        inputs = sorted((args.native_icds / "icd.d").glob("*.json"))
+        if not inputs:
+            raise ValueError(f"No native ICD manifests under {args.native_icds / 'icd.d'}")
+        for path in inputs:
+            if (manifests / path.name).exists():
+                raise ValueError(f"Native ICD manifest conflicts with Venus: {path.name}")
+            manifest = json.loads(path.read_text())
+            name = Path(manifest["ICD"]["library_path"]).name
+            image = libraries / name
+            if image.exists():
+                raise ValueError(f"Duplicate native ICD library: {name}")
+            shutil.copy2(input_file(args.native_icds / "lib" / name).resolve(), image)
+            for dependency in command_output("/usr/bin/otool", "-arch", "arm64", "-L", image).splitlines()[2:]:
+                if not dependency.strip().startswith(("/usr/lib/", "/System/Library/")):
+                    raise ValueError(f"{name} has an external dependency: {dependency.strip()}")
+            codesign(image, args.identity)
+            manifest["ICD"]["library_path"] = f"../../Frameworks/{name}"
+            (manifests / path.name).write_text(json.dumps(manifest, indent=2) + "\n")
+        shutil.copytree(args.native_icds / "licenses", licenses / "Native-Vulkan")
+
+
 def build(args, root, guest_inputs):
-    contents = root / "Applications/Venus.app/Contents"
+    contents = root / APP_BUNDLE / "Contents"
     helpers = contents / "Helpers"
     macos = contents / "MacOS"
     extensions = contents / "Library/SystemExtensions"
@@ -88,11 +160,18 @@ def build(args, root, guest_inputs):
     stage_qemu(contents, prefix=args.qemu_prefix, source=args.qemu_source, build=args.qemu_build,
                dependency_prefix=args.qemu_deps_prefix,
                firmware=args.edk2_firmware)
+    icon = Path(__file__).resolve().parents[1] / "app/Venus.icns"
+    shutil.copy2(input_file(icon), contents / "Resources/Venus.icns")
+    build_uninstaller(args, contents / "Resources/Uninstall Venus.pkg")
     license_dir = contents / "Resources/OpenSourceLicenses"
     project = Path(__file__).resolve().parents[2]
     shutil.copy2(project / "NOTICE", license_dir)
     shutil.copy2(project / "LICENSE.md", license_dir)
     shutil.copytree(project / "LICENSES", license_dir / "LICENSES")
+    (license_dir / "docs").mkdir(exist_ok=True)
+    shutil.copy2(project / "docs/PROVENANCE.md", license_dir / "docs")
+    (license_dir / "host/qemu").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(project / "host/qemu/sources.json", license_dir / "host/qemu")
     if args.mesa_licenses:
         shutil.copytree(args.mesa_licenses, license_dir / "Mesa")
 
@@ -111,6 +190,9 @@ def build(args, root, guest_inputs):
         entitlements = Path(__file__).resolve().parents[1] / "qemu/Entitlements.plist"
         codesign(helper, args.identity, entitlements if helper.name == QEMU_HELPER else None)
     verify_qemu(contents)
+    device_probe = helpers / "venus-vulkan-devices"
+    shutil.copy2(input_file(args.device_probe), device_probe)
+    codesign(device_probe, args.identity)
 
     framework = root / "Library/Frameworks/Venus.framework"
     shutil.copytree(args.framework, framework, symlinks=True)
@@ -119,6 +201,7 @@ def build(args, root, guest_inputs):
     for source in guest_inputs:
         shutil.copy2(source, guest_resources / source.name)
     create_dtb(contents, guest_resources, args.base_dtb)
+    stage_icds(framework, args, license_dir)
 
     codesign(framework, args.identity)
     codesign(driver, args.identity, args.driver_entitlements)
@@ -132,6 +215,9 @@ def package(args):
     if not args.guest:
         raise ValueError("Set VENUS_GUEST_ARTIFACTS_DIR to the Linux guest build's guest/artifacts directory")
     guest_inputs = [input_file(args.guest / filename) for filename in GUEST_ARTIFACTS]
+    manifest = args.guest / "nvidia-driver.json"
+    if manifest.exists():
+        guest_inputs.extend((input_file(manifest), input_file(args.guest / "nvidia-driver-license.txt")))
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="venus-package-", dir=output.parent) as temp:
@@ -148,16 +234,46 @@ def package(args):
                     "BundleOverwriteAction": "upgrade",
                     "RootRelativeBundlePath": bundle,
                 }
-                for bundle in ("Applications/Venus.app", "Library/Frameworks/Venus.framework")
+                for bundle in (str(APP_BUNDLE), "Library/Frameworks/Venus.framework")
             ], stream)
+        component = work / "VenusPayload.pkg"
         staged = work / "Venus.pkg"
+        local_signing = args.identity == "-"
         pkgbuild = [
             "/usr/bin/pkgbuild", "--root", root, "--component-plist", components,
             "--identifier", args.identifier, "--version", args.version, "--install-location", "/",
         ]
+        scripts = work / "install-scripts"
+        shutil.copytree(Path(__file__).resolve().parent / "install", scripts)
+        if local_signing:
+            (scripts / "ad-hoc-signing").touch()
+        command(*pkgbuild, "--scripts", scripts, component)
+        distribution = work / "Distribution"
+        document = ET.Element("installer-gui-script", {"minSpecVersion": "2"})
+        ET.SubElement(document, "title").text = "Venus vGPU"
+        ET.SubElement(document, "options", {"customize": "always", "hostArchitectures": "arm64"})
+        ET.SubElement(document, "domains", {"enable_localSystem": "true", "enable_anywhere": "false",
+                                            "enable_currentUserHome": "false"})
+        outline = ET.SubElement(document, "choices-outline")
+        ET.SubElement(outline, "line", {"choice": "signing"})
+        title = "Ad hoc signing (requires SIP disabled)" if local_signing else "Use the publisher signature"
+        description = (
+            "Sign Venus locally with the bundled entitlements. The installer checks SIP before copying files."
+            if local_signing else
+            "Install Venus with its existing publisher signature and embedded provisioning profiles."
+        )
+        choice = ET.SubElement(document, "choice", {"id": "signing", "title": title,
+                               "description": description, "start_selected": "true"})
+        ET.SubElement(choice, "pkg-ref", {"id": args.identifier})
+        ET.SubElement(document, "pkg-ref", {"id": args.identifier, "version": args.version}).text = component.name
+        app_reference = ET.SubElement(document, "pkg-ref", {"id": args.identifier})
+        must_close = ET.SubElement(app_reference, "must-close")
+        ET.SubElement(must_close, "app", {"id": args.identifier})
+        ET.ElementTree(document).write(distribution, encoding="utf-8", xml_declaration=True)
+        productbuild = ["/usr/bin/productbuild", "--distribution", distribution, "--package-path", work]
         if args.installer_identity:
-            pkgbuild += ["--sign", args.installer_identity]
-        command(*pkgbuild, staged)
+            productbuild += ["--sign", args.installer_identity]
+        command(*productbuild, staged)
         os.replace(staged, output)
     print(f"Created {output}")
 
@@ -165,10 +281,10 @@ def package(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("output", "app", "app-info", "app-entitlements", "driver",
-                   "driver-entitlements", "launcher", "framework", "loader-dir", "loader-source"):
+                   "driver-entitlements", "launcher", "framework", "loader-dir", "loader-source", "device-probe"):
         parser.add_argument(f"--{option}", type=Path, required=True)
     for option in ("guest", "base-dtb", "edk2-firmware", "app-profile", "driver-profile", "qemu-prefix",
-                   "qemu-source", "qemu-build", "qemu-deps-prefix", "mesa-licenses"):
+                   "qemu-source", "qemu-build", "qemu-deps-prefix", "mesa-licenses", "native-icds"):
         parser.add_argument(f"--{option}", type=lambda value: Path(value) if value else None)
     for option in ("identity", "installer-identity", "identifier", "version"):
         parser.add_argument(f"--{option}", required=True)

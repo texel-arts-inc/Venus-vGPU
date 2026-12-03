@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+set -eu
+
+[ "${3:-}" = / ] || { echo "Install Venus on the current startup disk." >&2; exit 1; }
+if [ -f "${0%/*}/ad-hoc-signing" ]; then
+    status=$(LC_ALL=C /usr/bin/csrutil status)
+    if ! printf '%s\n' "$status" | /usr/bin/grep -Fxq 'System Integrity Protection status: disabled.'; then
+        echo "Ad hoc Venus requires SIP to be disabled. Use a Developer ID signed Venus installer on this Mac." >&2
+        exit 1
+    fi
+fi
+processes=$(/bin/ps -axww -o comm=)
+if printf '%s\n' "$processes" | /usr/bin/grep -Eq     '^/Applications/(Venus|Venus vGPU Settings)[.]app/Contents/Helpers/(venus-vgpud|qemu-system-aarch64-vfio|ivshmem-server)[[:space:]]*$'; then
+    echo "Stop Venus before installing this update." >&2
+    exit 1
+fi

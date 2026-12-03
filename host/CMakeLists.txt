@@ -9,8 +9,9 @@ find_executable(VENUS_PYTHON NAMES python3 REQUIRED)
 
 set(VENUS_APP_ID com.texel-arts.venus-vgpu)
 set(VENUS_DRIVER_ID "${VENUS_APP_ID}.driver")
-set(VENUS_MACOS_MIN_VERSION "26.2" CACHE STRING "macOS deployment target for Venus.app")
+set(VENUS_MACOS_MIN_VERSION "26.2" CACHE STRING "macOS deployment target for Venus vGPU Settings.app")
 set(VENUS_GUEST_ARTIFACTS_DIR "" CACHE PATH "Directory containing the Linux guest artifacts")
+set(VENUS_NATIVE_ICDS_DIR "" CACHE PATH "Prefix with macOS Vulkan ICD libraries, manifests, and notices")
 set(VENUS_QEMU_PREFIX "" CACHE PATH "Optional existing patched and relocated QEMU runtime prefix")
 set(VENUS_QEMU_DEPS_PREFIX "" CACHE PATH "Prefix containing the source-built QEMU dependencies")
 set(VENUS_QEMU_ARCHIVE "" CACHE FILEPATH "Optional local QEMU 11.1.4 release archive")
@@ -34,8 +35,8 @@ set(app_executable "${CMAKE_CURRENT_BINARY_DIR}/app/Venus")
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/app")
 configure_file(app/Info.plist.in app/Info.plist @ONLY)
 set(app_sources
-    app/ContentView.swift app/MoveToApplications.swift app/QEMUBundleSupport.swift
-    app/SystemExtensionActivationManager.swift app/VenusMicroVM.swift app/VFIOUserHostAppApp.swift)
+    app/ContentView.swift app/NVIDIASetup.swift app/MoveToApplications.swift
+    app/SystemExtensionActivationManager.swift app/VenusMicroVM.swift app/VulkanDevices.swift app/VFIOUserHostAppApp.swift)
 add_custom_command(OUTPUT "${app_executable}"
     COMMAND "${VENUS_XCRUN}" --sdk macosx swiftc -O -target "arm64-apple-macosx${VENUS_MACOS_MIN_VERSION}"
         -module-cache-path "${CMAKE_CURRENT_BINARY_DIR}/app/module-cache"
@@ -186,11 +187,12 @@ add_custom_target(venus-package
         "--driver-profile=${VENUS_DRIVER_PROVISIONING_PROFILE}" --launcher "$<TARGET_FILE:venus-vgpud>"
         --mesa-licenses "${VENUS_MESA_SOURCE_DIR}/licenses"
         --framework "${VENUS_FRAMEWORK_DIR}" --loader-dir "${venus_vulkan_loader_dir}"
-        --loader-source "${venus_vulkan_loader_source}" "--guest=${VENUS_GUEST_ARTIFACTS_DIR}"
+        --loader-source "${venus_vulkan_loader_source}" --device-probe "${venus_vulkan_probe}"
+        "--native-icds=${VENUS_NATIVE_ICDS_DIR}" "--guest=${VENUS_GUEST_ARTIFACTS_DIR}"
         "--base-dtb=${VENUS_BASE_DTB}" "--edk2-firmware=${VENUS_EDK2_FIRMWARE_DIR}" "--identity=${VENUS_APP_SIGN_IDENTITY}"
         "--installer-identity=${VENUS_INSTALLER_SIGN_IDENTITY}"
         ${qemu_package_args}
-    DEPENDS venus-app venus-driver venus-vgpud venus-qemu venus-framework venus-vulkan-loader
+    DEPENDS venus-app venus-driver venus-vgpud venus-qemu venus-framework venus-vulkan-loader venus-vulkan-devices
     BYPRODUCTS "${package_file}" USES_TERMINAL VERBATIM)
 find_executable(VENUS_HDIUTIL NAMES hdiutil REQUIRED)
 add_custom_target(venus-dmg

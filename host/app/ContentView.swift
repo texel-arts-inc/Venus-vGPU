@@ -1,20 +1,15 @@
-// ContentView: setup checklist shown when the host app launches.
-//
-// Three rows:
-//   1. Location:  is the .app in /Applications?
-//   2. System extension: is the dext activated?
-//   3. CLI tools: is qemu-system-aarch64 installed in ~/.local/bin?
-//      (only shown once QEMU is actually bundled into the .app)
-
 import SwiftUI
 
 struct ContentView: View {
     @StateObject private var activationManager = SystemExtensionActivationManager.shared
     @StateObject private var microVM = VenusMicroVM.shared
-    @State private var layout = BundleLayout.current
-    @State private var cliStateForBundle: CliState = .missing
+    @StateObject private var vulkan = VulkanDevices()
+    @StateObject private var nvidiaSetup = NVIDIASetup()
     @State private var statusMessage: String = ""
     @State private var statusTimer: Timer?
+    @State private var confirmNVIDIAUninstall = false
+    @State private var confirmUninstall = false
+    @State private var uninstallAfterShutdown = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -23,30 +18,34 @@ struct ContentView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 14) {
-                LocationRow(layout: layout)
+                LocationRow()
                 ExtensionRow(
                     activationManager: activationManager,
                     canUninstall: !microVM.running && !microVM.disconnecting
                 )
+                if activationManager.isExtensionKnownActive {
+                    let detail = microVM.gpus.map(\.label).joined(separator: "\n")
+                    ChecklistRow(title: "External GPUs",
+                                 detail: detail.isEmpty ? "No Thunderbolt display controllers found." : detail,
+                                 state: detail.isEmpty ? .needsAction : .ok)
+                }
+                if nvidiaSetup.release != nil || nvidiaSetup.hasCachedDriver {
+                    nvidiaDriverRow
+                }
                 HStack {
                     Text(microVM.status)
                         .font(.caption)
                         .textSelection(.enabled)
                     Spacer()
-                    Button(microVM.running || microVM.disconnecting ? "Disconnect GPU" : "Start Venus") {
-                        if microVM.running { microVM.stop() } else { microVM.start() }
+                    SetupActionButton(microVM.running || microVM.disconnecting ? "Disconnect GPU" : "Start Venus") {
+                        if microVM.running { microVM.stop() } else { microVM.start(nvidiaOnly: nvidiaSetup.release != nil) }
                     }
-                    .disabled(!activationManager.isExtensionKnownActive || microVM.disconnecting)
+                    .disabled(microVM.disconnecting || (!microVM.running &&
+                              (!activationManager.isExtensionKnownActive || nvidiaSetup.busy ||
+                               (nvidiaSetup.release != nil && !nvidiaSetup.ready))))
                 }
-                if hasAnyBundledTool {
-                    CliRow(
-                        layout: layout,
-                        state: cliStateForBundle,
-                        onInstall: { runCliAction(install: true) },
-                        onUninstall: { runCliAction(install: false) },
-                        onAddToPath: { runAddToPath() }
-                    )
-                }
+                vulkanDeviceRow
+
             }
 
             Spacer(minLength: 0)
@@ -61,9 +60,36 @@ struct ContentView: View {
             refreshState()
             startPolling()
             microVM.driverChanged(active: activationManager.isExtensionKnownActive)
+            vulkan.refresh()
         }
         .onChange(of: activationManager.isExtensionKnownActive) { _, active in
             microVM.driverChanged(active: active)
+        }
+        .onChange(of: microVM.readyGPUs) { _, _ in vulkan.refresh() }
+        .onChange(of: microVM.gpus.contains(where: { $0.vendor == 0x10de })) { _, hasNVIDIA in
+            if hasNVIDIA { nvidiaSetup.showAgreement() }
+        }
+        .sheet(isPresented: $nvidiaSetup.showingAgreement) { NVIDIAAgreementView(setup: nvidiaSetup) }
+        .onChange(of: microVM.disconnecting) { _, disconnecting in
+            guard !disconnecting, uninstallAfterShutdown else { return }
+            uninstallAfterShutdown = false
+            if microVM.gpuReleaseConfirmed {
+                deactivateForUninstall()
+            } else {
+                statusMessage = "Uninstall paused because Venus could not confirm GPU release."
+            }
+        }
+        .alert("Uninstall downloaded NVIDIA driver?", isPresented: $confirmNVIDIAUninstall) {
+            Button("Cancel", role: .cancel) {}
+            Button("Uninstall NVIDIA Driver", role: .destructive) { uninstallNVIDIADriver() }
+        } message: {
+            Text("This removes the driver download and its license acceptance. Download the driver again before starting Venus.")
+        }
+        .alert("Uninstall Venus vGPU?", isPresented: $confirmUninstall) {
+            Button("Cancel", role: .cancel) {}
+            Button("Uninstall Venus", role: .destructive) { beginUninstall() }
+        } message: {
+            Text("Venus will stop its microVMs, deactivate its driver, and open the uninstaller. The uninstaller removes your downloaded NVIDIA driver and keeps your personal settings.")
         }
         .onDisappear { stopPolling() }
     }
@@ -81,9 +107,7 @@ struct ContentView: View {
     }
 
     private var footer: some View {
-        let isReady = isLocationOK
-            && activationManager.isExtensionKnownActive
-            && isCliReady
+        let isReady = installedInApplications && activationManager.isExtensionKnownActive
         let footerText = statusMessage.isEmpty
             ? activationManager.statusMessage
             : statusMessage
@@ -96,85 +120,117 @@ struct ContentView: View {
 
             Spacer()
 
-            if isReady && microVM.status == "Venus vGPU ready" {
+            if isReady && !microVM.readyGPUs.isEmpty && !microVM.disconnecting {
                 Label("Ready", systemImage: "checkmark.seal.fill")
                     .font(.callout)
                     .foregroundStyle(.green)
             }
+
+            Button("Uninstall Venus…") { confirmUninstall = true }
+                .disabled(!canUninstallVenus)
 
             Button("Quit") { NSApplication.shared.terminate(nil) }
                 .keyboardShortcut("q")
         }
     }
 
-    private var isLocationOK: Bool {
-        if case .ok = locationState(layout) { return true }
-        return false
+    private var vulkanDeviceRow: some View {
+        ChecklistRow(title: "Default Vulkan device", detail: vulkan.status, state: .ok) {
+            Picker("Default Vulkan device", selection: Binding(
+                get: { vulkan.preferred }, set: { vulkan.select($0) }
+            )) {
+                Text("Automatic").tag("")
+                if !vulkan.preferred.isEmpty && !vulkan.devices.contains(where: { $0.id == vulkan.preferred }) {
+                    Text("Preferred device unavailable").tag(vulkan.preferred)
+                }
+                ForEach(vulkan.devices) { device in
+                    Text(device.label).tag(device.id)
+                }
+            }
+            .labelsHidden()
+            .frame(maxWidth: 280)
+            SetupActionButton("Refresh Devices") { vulkan.refresh() }
+                .disabled(vulkan.scanning)
+        }
     }
 
-    /// True if any CLI tool was actually compiled/copied into this bundle —
-    /// drives whether the CLI row is shown at all.
-    private var hasAnyBundledTool: Bool {
-        kCliTools.contains { layout.isToolBundled($0) }
+    private var nvidiaDriverRow: some View {
+        let ready = nvidiaSetup.ready
+        return ChecklistRow(
+            title: ready ? "NVIDIA driver downloaded" : "NVIDIA driver setup",
+            detail: ready ? nvidiaSetup.updateStatus
+                : "Review the agreement and download the driver directly from NVIDIA.",
+            state: ready ? .ok : .needsAction
+        ) {
+            VStack(alignment: .trailing, spacing: 6) {
+                if ready {
+                    HStack(spacing: 8) {
+                        SetupActionButton(nvidiaSetup.checkingUpdate ? "Checking…" : "Check for Updates") {
+                            Task { await nvidiaSetup.checkForUpdates() }
+                        }
+                        .disabled(nvidiaSetup.checkingUpdate)
+                        SetupActionButton("Redownload") { nvidiaSetup.showAgreement(redownload: true) }
+                            .disabled(!canChangeNVIDIADriver)
+                    }
+                } else if nvidiaSetup.release != nil {
+                    SetupActionButton("Review Agreement") { nvidiaSetup.showAgreement() }
+                        .disabled(!canChangeNVIDIADriver)
+                }
+                if nvidiaSetup.hasCachedDriver {
+                    SetupActionButton("Uninstall NVIDIA…") { confirmNVIDIAUninstall = true }
+                        .disabled(!canChangeNVIDIADriver)
+                }
+            }
+        }
     }
 
-    /// "Ready" requires every bundled CLI wrapper to be installed AND for
-    /// `~/.local/bin` to be on PATH. If nothing's bundled (UI-only build with
-    /// neither qemu nor vfio-ctl), the CLI row isn't shown and the readiness
-    /// check skips it entirely.
-    private var isCliReady: Bool {
-        guard hasAnyBundledTool else { return true }
-        guard case .ok = cliStateForBundle else { return false }
-        return pathContainsCliDir()
+    private var canChangeNVIDIADriver: Bool {
+        !microVM.running && !microVM.disconnecting && !nvidiaSetup.busy && !nvidiaSetup.checkingUpdate
+    }
+
+    private func uninstallNVIDIADriver() {
+        guard canChangeNVIDIADriver else { return }
+        do {
+            try nvidiaSetup.uninstallDriver()
+            statusMessage = "Downloaded NVIDIA driver removed."
+        } catch {
+            statusMessage = "Could not remove the downloaded driver. \(error.localizedDescription)"
+        }
+    }
+
+    private var canUninstallVenus: Bool {
+        installedInApplications && !microVM.disconnecting && !nvidiaSetup.busy
+            && !activationManager.requestInFlight && activationManager.pendingReboot == nil
+            && activationManager.hasRegisteredDriver != nil
+    }
+
+    private func beginUninstall() {
+        guard canUninstallVenus else { return }
+        statusMessage = ""
+        if microVM.running {
+            uninstallAfterShutdown = microVM.stop()
+        } else {
+            deactivateForUninstall()
+        }
+    }
+
+    private func deactivateForUninstall() {
+        guard let package = Bundle.main.url(forResource: "Uninstall Venus", withExtension: "pkg") else {
+            statusMessage = "The Venus uninstall package is missing. Reinstall Venus vGPU."
+            return
+        }
+        activationManager.deactivateForUninstall {
+            if NSWorkspace.shared.open(package) {
+                NSApplication.shared.terminate(nil)
+            } else {
+                statusMessage = "Could not open the Venus uninstall package."
+            }
+        }
     }
 
     private func refreshState() {
-        layout = BundleLayout.current
         activationManager.refreshExtensionActiveState()
-        cliStateForBundle = cliAggregateState(layout)
-    }
-
-    private func runCliAction(install: Bool) {
-        let actions = install ? installCli(layout) : uninstallCli()
-        statusMessage = actions.joined(separator: "; ")
-        refreshState()
-    }
-
-    private func runAddToPath() {
-        let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
-        let shellName = (shell as NSString).lastPathComponent
-        let rcGuess: String
-        switch shellName {
-        case "zsh":               rcGuess = "~/.zshrc"
-        case "bash":              rcGuess = "~/.bash_profile"
-        case "sh", "dash", "ksh": rcGuess = "~/.profile"
-        default:                  rcGuess = "(your shell rc file)"
-        }
-
-        let confirm = NSAlert()
-        confirm.messageText = "Add \(cliInstallDir().path) to PATH?"
-        confirm.informativeText = """
-            This will append a small managed block to \(rcGuess) so the qemu \
-            command is on your PATH in new terminal windows.
-            """
-        confirm.alertStyle = .informational
-        confirm.addButton(withTitle: "Add to PATH")
-        confirm.addButton(withTitle: "Cancel")
-        guard confirm.runModal() == .alertFirstButtonReturn else { return }
-
-        switch addCliDirToPath() {
-        case .alreadyOnPath:
-            statusMessage = "Already on PATH."
-        case .alreadyConfigured(let file):
-            statusMessage = "PATH entry already present in \(file). Open a new terminal window."
-        case .appended(let file):
-            statusMessage = "Added to \(file). Open a new terminal window for it to take effect."
-        case .unsupportedShell(let name, _):
-            statusMessage = "Unsupported shell (\(name)). Add \(cliInstallDir().path) to PATH manually."
-        case .failed(let err):
-            statusMessage = "Failed: \(err)"
-        }
-        refreshState()
+        microVM.refreshGPUs()
     }
 
     private func startPolling() {
@@ -192,28 +248,24 @@ struct ContentView: View {
 
 // MARK: - Row: Location
 
-private struct LocationRow: View {
-    let layout: BundleLayout
+private var installedInApplications: Bool {
+    Bundle.main.bundleURL.path.hasPrefix("/Applications/")
+}
 
+private struct LocationRow: View {
     var body: some View {
-        switch locationState(layout) {
-        case .ok:
-            ChecklistRow(
-                title: "Located in /Applications",
-                detail: layout.bundleURL.path,
-                state: .ok
-            )
-        case .wrongPlace(let path):
+        let bundle = Bundle.main.bundleURL
+        if installedInApplications {
+            ChecklistRow(title: "Located in /Applications", detail: bundle.path, state: .ok)
+        } else {
             ChecklistRow(
                 title: "Move to /Applications",
-                detail: "Currently at \(path). Drag this app to /Applications, then open it from there.",
+                detail: "Currently at \(bundle.path). Drag this app to /Applications, then open it from there.",
                 state: .needsAction
             ) {
-                Button("Show in Finder") {
-                    revealBundleInFinder(layout)
+                SetupActionButton("Show in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([bundle])
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
             }
         }
     }
@@ -234,9 +286,11 @@ private struct ExtensionRow: View {
                 detail: "Enable Venus in System Settings → Login Items & Extensions → Driver Extensions.",
                 state: .needsAction
             ) {
-                Button("Open Settings") { openSystemSettingsExtensions() }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                SetupActionButton("Open Settings", prominent: true) {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_SystemExtensions") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
             }
         } else if activationManager.requestInFlight {
             ChecklistRow(title: "Driver request in progress", detail: activationManager.statusMessage, state: .pending)
@@ -252,9 +306,7 @@ private struct ExtensionRow: View {
                     detail: activationManager.extensionIdentifier,
                     state: .ok
                 ) {
-                    Button("Uninstall Driver") { confirmAndDeactivate() }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                    SetupActionButton("Uninstall Driver") { confirmAndDeactivate() }
                         .disabled(!canUninstall)
                 }
             case .differentBuild(let version, _):
@@ -264,13 +316,10 @@ private struct ExtensionRow: View {
                     state: .needsAction
                 ) {
                     HStack {
-                        Button("Uninstall Driver") { confirmAndDeactivate() }
-                            .buttonStyle(.bordered)
+                        SetupActionButton("Uninstall Driver") { confirmAndDeactivate() }
                             .disabled(!canUninstall)
-                        Button("Activate") { activationManager.activate() }
-                            .buttonStyle(.borderedProminent)
+                        SetupActionButton("Activate", prominent: true) { activationManager.activate() }
                     }
-                    .controlSize(.small)
                 }
             case .unverified:
                 activationRow("Activate Bundled Driver", detail: "Venus could not verify the installed driver.")
@@ -288,9 +337,7 @@ private struct ExtensionRow: View {
 
     private func activationRow(_ title: String, detail: String) -> some View {
         ChecklistRow(title: title, detail: detail, state: .needsAction) {
-            Button("Activate") { activationManager.activate() }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+            SetupActionButton("Activate", prominent: true) { activationManager.activate() }
         }
     }
 
@@ -311,74 +358,31 @@ private struct ExtensionRow: View {
     }
 }
 
-// MARK: - Row: CLI tools
+private struct SetupActionButton: View {
+    let title: LocalizedStringKey
+    let prominent: Bool
+    let action: () -> Void
 
-private struct CliRow: View {
-    let layout: BundleLayout
-    let state: CliState
-    let onInstall: () -> Void
-    let onUninstall: () -> Void
-    let onAddToPath: () -> Void
-
-    /// Names of the CLI tools we actually installed/will install for this
-    /// bundle. UI-only builds (no dist/) only ship qemu-vfio-apple.
-    private var bundledToolNames: [String] {
-        kCliTools.filter { layout.isToolBundled($0) }
-    }
-
-    private var toolList: String {
-        bundledToolNames.joined(separator: ", ")
+    init(_ title: LocalizedStringKey, prominent: Bool = false, action: @escaping () -> Void) {
+        self.title = title
+        self.prominent = prominent
+        self.action = action
     }
 
     var body: some View {
-        switch state {
-        case .ok:
-            let onPath = pathContainsCliDir()
-            ChecklistRow(
-                title: onPath
-                    ? "CLI tools installed (\(toolList))"
-                    : "Add \(cliInstallDir().path) to PATH",
-                detail: onPath
-                    ? "Wrappers in \(cliInstallDir().path) launch the bundled binaries."
-                    : "Installed in \(cliInstallDir().path), but that directory isn't on your PATH — new terminal windows won't find the commands.",
-                state: onPath ? .ok : .needsAction
-            ) {
-                HStack(spacing: 8) {
-                    if !onPath {
-                        Button("Add to PATH") { onAddToPath() }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                    }
-                    Button("Uninstall") { onUninstall() }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                }
+        Group {
+            if prominent {
+                button.buttonStyle(.borderedProminent)
+            } else {
+                button.buttonStyle(.bordered)
             }
-        case .stale(let path, let reason):
-            ChecklistRow(
-                title: "Reinstall CLI tools",
-                detail: "\(path) (\(reason)). Reinstall to point at this app.",
-                state: .needsAction
-            ) {
-                HStack(spacing: 8) {
-                    Button("Reinstall") { onInstall() }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                    Button("Remove") { onUninstall() }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                }
-            }
-        case .missing:
-            ChecklistRow(
-                title: "Install CLI tools",
-                detail: "Adds wrappers in \(cliInstallDir().path) for: \(toolList).",
-                state: .needsAction
-            ) {
-                Button("Install") { onInstall() }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-            }
+        }
+        .controlSize(.small)
+    }
+
+    private var button: some View {
+        Button(action: action) {
+            Text(title).lineLimit(1).frame(width: 126)
         }
     }
 }

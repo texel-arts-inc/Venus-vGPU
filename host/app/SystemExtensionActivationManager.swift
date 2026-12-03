@@ -24,6 +24,7 @@ final class SystemExtensionActivationManager: NSObject, ObservableObject {
 
     @Published private(set) var driverState: DriverState = .checking
     @Published private(set) var statusMessage = ""
+    @Published private(set) var hasRegisteredDriver: Bool?
     @Published private(set) var requestInFlight = false
     @Published private(set) var pendingReboot: String?
 
@@ -36,6 +37,7 @@ final class SystemExtensionActivationManager: NSObject, ObservableObject {
     private var lifecycleRequest: OSSystemExtensionRequest?
     private var requestKind: RequestKind?
     private var verifyingActivation = false
+    private var deactivationCompletion: (() -> Void)?
 
     override init() {
         let identifier = Bundle.main.bundleIdentifier! + ".driver"
@@ -59,6 +61,17 @@ final class SystemExtensionActivationManager: NSObject, ObservableObject {
             submit(.deactivation)
         default:
             return
+        }
+    }
+
+    func deactivateForUninstall(completion: @escaping () -> Void) {
+        guard lifecycleRequest == nil, pendingReboot == nil,
+              let hasRegisteredDriver else { return }
+        if hasRegisteredDriver {
+            deactivationCompletion = completion
+            submit(.deactivation)
+        } else {
+            completion()
         }
     }
 
@@ -124,6 +137,7 @@ extension SystemExtensionActivationManager: @preconcurrency OSSystemExtensionReq
         guard request === propertiesRequest else { return }
         propertiesRequest = nil
         let records = properties.filter { $0.bundleIdentifier == extensionIdentifier }
+        hasRegisteredDriver = records.contains { !$0.isUninstalling }
         let enabled = records.filter { $0.isEnabled && !$0.isUninstalling }
         if enabled.contains(where: matchesBundledDriver) {
             driverState = .active
@@ -177,12 +191,17 @@ extension SystemExtensionActivationManager: @preconcurrency OSSystemExtensionReq
         lifecycleRequest = nil
         requestKind = nil
         requestInFlight = false
+        let completion = deactivationCompletion
+        deactivationCompletion = nil
 
         switch result {
         case .completed:
             verifyingActivation = kind == .activation
             statusMessage = verifyingActivation ? "Checking the active driver…" : "Driver deactivated."
-            if kind == .deactivation { driverState = .inactive }
+            if kind == .deactivation {
+                driverState = .inactive
+                completion?()
+            }
         case .willCompleteAfterReboot:
             pendingReboot = kind == .activation
                 ? "Restart the Mac to finish activating the bundled driver."
@@ -197,6 +216,7 @@ extension SystemExtensionActivationManager: @preconcurrency OSSystemExtensionReq
     func request(_ request: OSSystemExtensionRequest, didFailWithError error: Error) {
         if request === propertiesRequest {
             propertiesRequest = nil
+            hasRegisteredDriver = nil
             if driverState == .checking { driverState = .unverified }
             if verifyingActivation {
                 verifyingActivation = false
@@ -208,6 +228,7 @@ extension SystemExtensionActivationManager: @preconcurrency OSSystemExtensionReq
         lifecycleRequest = nil
         requestKind = nil
         requestInFlight = false
+        deactivationCompletion = nil
         statusMessage = "Driver request failed: \(error.localizedDescription)"
         refreshExtensionActiveState()
     }

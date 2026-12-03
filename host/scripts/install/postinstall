@@ -1,0 +1,28 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+set -eu
+
+[ "${3:-}" = / ] || exit 1
+app='/Applications/Venus vGPU Settings.app'
+framework=/Library/Frameworks/Venus.framework
+driver=$app/Contents/Library/SystemExtensions/com.texel-arts.venus-vgpu.driver.dext
+
+# Verify the installed payload before local signing or legacy cleanup.
+/usr/bin/codesign --verify --strict --deep "$app"
+/usr/bin/codesign --verify --strict "$framework"
+if [ -f "${0%/*}/ad-hoc-signing" ]; then
+    for bundle in "$driver" "$framework" "$app"; do
+        /usr/bin/codesign --force --sign - --timestamp=none \
+            --preserve-metadata=identifier,entitlements "$bundle"
+    done
+    /usr/bin/codesign --verify --strict --deep "$app"
+    /usr/bin/codesign --verify --strict "$framework"
+fi
+
+# macOS Installer treats the new path as a separate bundle. Remove a verified
+# copy of the old Venus settings app after the new payload is ready.
+legacy=/Applications/Venus.app
+if [ -d "$legacy" ] && [ ! -L "$legacy" ] &&
+    /usr/bin/codesign --verify --strict --deep -R='identifier "com.texel-arts.venus-vgpu"' "$legacy" >/dev/null 2>&1; then
+    /bin/rm -rf -- "$legacy"
+fi

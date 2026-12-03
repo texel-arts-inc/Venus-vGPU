@@ -20,6 +20,8 @@ ExternalProject_Add(venus-vulkan-headers EXCLUDE_FROM_ALL TRUE
     CMAKE_GENERATOR Ninja
     CMAKE_ARGS ${venus_vulkan_build_args} -DVULKAN_HEADERS_ENABLE_TESTS=OFF)
 
+find_package(Git REQUIRED)
+set(venus_vulkan_loader_patch "${PROJECT_SOURCE_DIR}/patches/vulkan-loader/venus-devices.patch")
 set(venus_vulkan_loader_source "${CMAKE_CURRENT_BINARY_DIR}/vulkan-loader-src")
 ExternalProject_Add(venus-vulkan-loader EXCLUDE_FROM_ALL TRUE
     GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Loader.git
@@ -27,7 +29,23 @@ ExternalProject_Add(venus-vulkan-loader EXCLUDE_FROM_ALL TRUE
     SOURCE_DIR "${venus_vulkan_loader_source}"
     DEPENDS venus-vulkan-headers
     UPDATE_DISCONNECTED TRUE
+    PATCH_COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=<SOURCE_DIR>" "-DGIT=${GIT_EXECUTABLE}"
+        "-DPATCH_FILES=${venus_vulkan_loader_patch}" -P "${PROJECT_SOURCE_DIR}/cmake/ApplyPatches.cmake"
     CMAKE_GENERATOR Ninja
     CMAKE_ARGS ${venus_vulkan_build_args}
         "-DVulkanHeaders_DIR=${venus_vulkan_prefix}/share/cmake/VulkanHeaders"
         -DBUILD_TESTS=OFF -DUPDATE_DEPS=OFF)
+
+ExternalProject_Add_StepDependencies(venus-vulkan-loader patch "${venus_vulkan_loader_patch}")
+
+set(venus_vulkan_probe "${CMAKE_CURRENT_BINARY_DIR}/vulkan-tools/venus-vulkan-devices")
+add_custom_command(OUTPUT "${venus_vulkan_probe}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/vulkan-tools"
+    COMMAND "${CMAKE_C_COMPILER}" -arch arm64 -isysroot "${CMAKE_OSX_SYSROOT}"
+        "-mmacosx-version-min=${VENUS_MACOS_MIN_VERSION}" -O2
+        -I "${venus_vulkan_prefix}/include" "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/devices.c"
+        "${venus_vulkan_loader_dir}/libvulkan.1.dylib"
+        "-Wl,-rpath,@loader_path/../Frameworks" -o "${venus_vulkan_probe}"
+    DEPENDS venus-vulkan-loader "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/devices.c"
+    VERBATIM)
+add_custom_target(venus-vulkan-devices DEPENDS "${venus_vulkan_probe}")

@@ -12,7 +12,8 @@ from pathlib import Path
 
 SYSTEM_PREFIXES = ("/usr/lib/", "/System/Library/")
 QEMU_HELPER = "qemu-system-aarch64-vfio"
-INSTALL_DATA = Path("/Applications/Venus.app/Contents/Resources/QEMU")
+APP_BUNDLE = Path("Applications/Venus vGPU Settings.app")
+INSTALL_DATA = Path("/") / APP_BUNDLE / "Contents/Resources/QEMU"
 
 
 def command(*args):
@@ -198,6 +199,13 @@ def stage_qemu(contents, *, prefix=None, source=None, build=None, dependency_pre
                         shutil.copyfileobj(compressed, unpacked)
         notices = firmware if firmware else source / "pc-bios"
         shutil.copy2(notices / "edk2-licenses.txt", qemu_data)
+    relocate_firmware_descriptors(qemu_data)
+    for link in contents.rglob("*"):
+        if link.is_symlink() and not link.resolve(strict=True).is_relative_to(contents):
+            raise ValueError(f"Runtime symlink leaves the app bundle: {link}")
+
+
+def relocate_firmware_descriptors(qemu_data):
     for descriptor in (qemu_data / "firmware").glob("*.json"):
         firmware = json.loads(descriptor.read_text())
         for key in ("executable", "nvram-template"):
@@ -209,6 +217,3 @@ def stage_qemu(contents, *, prefix=None, source=None, build=None, dependency_pre
                 raise ValueError(f"{descriptor} references missing firmware: {filename}")
             entry["filename"] = str(INSTALL_DATA / filename)
         descriptor.write_text(json.dumps(firmware, indent=4) + "\n")
-    for link in contents.rglob("*"):
-        if link.is_symlink() and not link.resolve(strict=True).is_relative_to(contents):
-            raise ValueError(f"Runtime symlink leaves the app bundle: {link}")

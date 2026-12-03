@@ -19,11 +19,11 @@ cmake --build build-host --target venus-package
 ```
 
 The target produces `build-host/Venus vGPU.pkg`. The package installs
-`/Applications/Venus.app` and `/Library/Frameworks/Venus.framework`. The
+`/Applications/Venus vGPU Settings.app` and `/Library/Frameworks/Venus.framework`. The
 app carries a private headless arm64 QEMU runtime, `qemu-img`, and the
 Darwin IVSHMEM server. The installer includes a Vulkan loader built from
 pinned Khronos sources at
-`/Applications/Venus.app/Contents/Frameworks/libvulkan.1.dylib`.
+`/Applications/Venus vGPU Settings.app/Contents/Frameworks/libvulkan.1.dylib`.
 For applications you build, add that directory to the application's runtime
 search path and set `VK_DRIVER_FILES` to
 `/Library/Frameworks/Venus.framework/Resources/icd.d/Venus_icd.json`.
@@ -47,6 +47,37 @@ relocated 11.1.4 runtime with the matching Venus VFIO and IVSHMEM changes
 for local package validation. `VENUS_BASE_DTB` accepts a device tree
 generated with the same HVF, CPU and memory configuration.
 
+## App icon
+
+To regenerate `Venus.icns` from the selected Venus lava landscape in
+`host/app/Venus.png`, run this command from the repository root on macOS.
+
+```sh
+host/scripts/generate-icon.sh
+```
+
+## Native Vulkan drivers
+
+The packaged loader discovers `/Library/Frameworks/Venus.framework/Resources/icd.d`
+in addition to the ordinary macOS Vulkan driver locations. Give a package
+build `VENUS_NATIVE_ICDS_DIR` to install macOS-native drivers with the Venus ICD.
+The driver staging directory has three subdirectories.
+
+| Directory | Inputs |
+| --- | --- |
+| `icd.d` | Vulkan ICD JSON manifests, including the portability flag where required |
+| `lib` | The arm64 Mach-O libraries named by those manifests |
+| `licenses` | License texts and source/version attribution for the staged drivers |
+
+Stage MoltenVK from its macOS source build, KosmicKrisp from a Mesa macOS
+build or the Vulkan SDK, and Lavapipe from an arm64 Mesa build. The packager
+rewrites the manifest library paths relative to the framework and verifies
+that these libraries use only macOS system dylibs. For Lavapipe, link the
+AArch64 LLVM libraries statically and add `-Dcpp_rtti=false` if LLVM was
+built without RTTI. The Mesa build uses `-Dvulkan-drivers=swrast`
+and `-Dplatforms=macos`. The native drivers start in the calling process
+without a microVM. [Mesa build documentation](https://docs.mesa3d.org/install.html)
+
 ## Activation and signing
 
 The default signing identity is ad hoc, for local build and package
@@ -57,13 +88,27 @@ The Apple-issued entitlements and provisioning profiles must cover the
 bundle IDs `com.texel-arts.venus-vgpu` and
 `com.texel-arts.venus-vgpu.driver`. If your provisioned DriverKit
 entitlements differ, pass the plist with `VENUS_DRIVER_ENTITLEMENTS`.
-`VENUS_INSTALLER_SIGN_IDENTITY` selects the optional installer signing
-identity. Notarize and staple a distribution build before shipping it.
+Set `VENUS_INSTALLER_SIGN_IDENTITY` to the Developer ID Installer
+identity for public distribution. The `venus-dmg` target creates the
+container. Follow the [release requirements](../docs/RELEASING.md#sign-and-test)
+to sign, notarize, staple, and validate it.
+
+Installer shows the signing mode available in that artifact. An ad hoc
+build checks that SIP is disabled before copying any files, then signs
+and verifies Venus locally with its bundled entitlements. A publisher-signed
+build uses the identities and provisioning profiles supplied at build time.
 
 After installing a provisioned build, open Venus from Applications,
 activate the system extension, and use **Start Venus** with the GPU
-connected. **Disconnect GPU** stops the guest and checks for DriverKit
-release before telling you the enclosure can be disconnected.
+connected. **Disconnect GPU** stops the active microVMs and checks that
+DriverKit has released each GPU before you disconnect an enclosure.
+
+To remove Venus, choose **Uninstall Venus…** in the app and approve the
+macOS Installer prompt. Venus stops its microVM, requests DriverKit
+deactivation, and removes its app, framework, and package receipt. If
+macOS requests a reboot, finish the uninstall after restarting. The
+uninstaller removes the signed-in user's downloaded NVIDIA driver and
+its agreement receipt. It keeps user settings.
 
 The NVIDIA-free maintenance guest verifies the guest boot path. To serve
 Vulkan, package a guest with a compatible GPU renderer and driver.

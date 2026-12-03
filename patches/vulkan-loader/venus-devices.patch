@@ -1,0 +1,130 @@
+--- a/loader/loader.c
++++ b/loader/loader.c
+@@ -42,7 +42,11 @@
+ 
+ #if defined(__APPLE__)
+ #include <CoreFoundation/CoreFoundation.h>
++#include <fcntl.h>
++#include <pwd.h>
+ #include <sys/param.h>
++#include <sys/stat.h>
++#include <unistd.h>
+ #endif
+ 
+ #include <sys/types.h>
+@@ -3217,6 +3221,15 @@
+             }
+ #endif  // __APPLE__
+             if (search_outside_of_bundle) {
++#if defined(__APPLE__)
++                if (!strcmp(relative_location, VK_DRIVERS_INFO_RELATIVE_DIR)) {
++                    vk_result = copy_data_file_info(inst, "/Library/Frameworks/Venus.framework/Resources/icd.d",
++                                                    NULL, 0, &search_paths);
++                    if (vk_result != VK_SUCCESS) {
++                        goto out;
++                    }
++                }
++#endif
+                 // Only add the home folders if not NULL
+                 if (NULL != home_config_dir) {
+                     vk_result = copy_data_file_info(inst, home_config_dir, relative_location, rel_size, &search_paths);
+@@ -6606,6 +6619,86 @@
+     return res;
+ }
+ 
++#if defined(__APPLE__)
++static bool venus_preferred_device_id(char id[VK_UUID_SIZE * 4 + 2]) {
++    struct passwd entry, *user;
++    char buffer[4096], path[PATH_MAX];
++    const uid_t owner = geteuid();
++    if (!owner || getuid() != owner || getpwuid_r(owner, &entry, buffer, sizeof(buffer), &user) || !user) {
++        return false;
++    }
++    int length = snprintf(path, sizeof(path), "%s/Library/Application Support/Venus vGPU/default-vulkan-device", user->pw_dir);
++    if (length < 0 || (size_t)length >= sizeof(path)) {
++        return false;
++    }
++    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
++    if (fd < 0) {
++        return false;
++    }
++    struct stat info;
++    bool valid = fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_uid == owner &&
++                 read(fd, id, VK_UUID_SIZE * 4 + 2) == VK_UUID_SIZE * 4 + 1 && id[VK_UUID_SIZE * 4] == '\n';
++    close(fd);
++    if (valid) {
++        id[VK_UUID_SIZE * 4] = '\0';
++    }
++    return valid;
++}
++
++static unsigned venus_device_rank(VkPhysicalDeviceType type) {
++    switch (type) {
++        case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return 3;
++        case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU:
++        case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: return 2;
++        case VK_PHYSICAL_DEVICE_TYPE_CPU: return 0;
++        default: return 1;
++    }
++}
++
++static void venus_prefer_physical_device(struct loader_instance* inst) {
++    if (inst->phys_dev_count_term < 2) {
++        return;
++    }
++    char preferred[VK_UUID_SIZE * 4 + 2];
++    const bool has_preference = venus_preferred_device_id(preferred);
++    uint32_t first = 0;
++    unsigned best_rank = 0;
++    for (uint32_t i = 0; i < inst->phys_dev_count_term; ++i) {
++        struct loader_physical_device_term* device = inst->phys_devs_term[i];
++        const struct loader_icd_term* icd = device->this_icd_term;
++        if (has_preference && icd->dispatch.GetPhysicalDeviceProperties2) {
++            VkPhysicalDeviceIDProperties ids = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
++            VkPhysicalDeviceProperties2 properties = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &ids};
++            icd->dispatch.GetPhysicalDeviceProperties2(device->phys_dev, &properties);
++            char actual[VK_UUID_SIZE * 4 + 1];
++            for (unsigned j = 0; j < VK_UUID_SIZE; ++j) {
++                snprintf(actual + 2 * j, 3, "%02x", ids.deviceUUID[j]);
++            }
++            for (unsigned j = 0; j < VK_UUID_SIZE; ++j) {
++                snprintf(actual + 2 * (VK_UUID_SIZE + j), 3, "%02x", ids.driverUUID[j]);
++            }
++            if (!strcmp(preferred, actual)) {
++                first = i;
++                break;
++            }
++        }
++        VkPhysicalDeviceProperties properties;
++        icd->dispatch.GetPhysicalDeviceProperties(device->phys_dev, &properties);
++        unsigned rank = venus_device_rank(properties.deviceType);
++        if (rank > best_rank) {
++            first = i;
++            best_rank = rank;
++        }
++    }
++    if (first) {
++        struct loader_physical_device_term* selected = inst->phys_devs_term[first];
++        memmove(inst->phys_devs_term + 1, inst->phys_devs_term, first * sizeof(*inst->phys_devs_term));
++        inst->phys_devs_term[0] = selected;
++    }
++}
++
++#endif
++
+ VKAPI_ATTR VkResult VKAPI_CALL terminator_EnumeratePhysicalDevices(VkInstance instance, uint32_t* pPhysicalDeviceCount,
+                                                                    VkPhysicalDevice* pPhysicalDevices) {
+     struct loader_instance* inst = (struct loader_instance*)instance;
+@@ -6629,7 +6722,11 @@
+             res = loader_apply_settings_device_configurations(inst, pPhysicalDeviceCount, pPhysicalDevices);
+         }
+     } else {
+-        // Otherwise just copy the physical devices up normally and pass it up the chain
++#if defined(__APPLE__)
++        if (pPhysicalDevices != NULL) {
++            venus_prefer_physical_device(inst);
++        }
++#endif
+         uint32_t copy_count = inst->phys_dev_count_term;
+         if (NULL != pPhysicalDevices) {
+             if (copy_count > *pPhysicalDeviceCount) {
