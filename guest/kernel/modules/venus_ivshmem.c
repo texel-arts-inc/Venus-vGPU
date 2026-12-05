@@ -5,6 +5,7 @@
 #include <linux/fs.h>
 #include <linux/interrupt.h>
 #include <linux/ioctl.h>
+#include <linux/log2.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -212,7 +213,7 @@ static int venus_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	resource_size_t length = pci_resource_len(pdev, IV_MEMORY_BAR);
 	int err;
 
-	if ((length != SZ_4M && length != SZ_32M) ||
+	if ((length < SZ_32M || !is_power_of_2(length)) ||
 	    !(pci_resource_flags(pdev, IV_MEMORY_BAR) & IORESOURCE_PREFETCH))
 		return -EINVAL;
 	err = pcim_enable_device(pdev);

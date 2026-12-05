@@ -32,8 +32,6 @@ enum {
 #define VENUS_IVSHMEM_PEER _IOR('V', 0, uint32_t)
 #define VENUS_IVSHMEM_SLICE _IOW('V', 1, struct rv_ivshmem_slice)
 #define VENUS_IVSHMEM_SIZE _IOR('V', 2, uint64_t)
-#define RV_VRAM_ID_FIRST UINT32_C(0x40000000)
-#define RV_VRAM_ID_END   UINT32_C(0x80000000)
 #define RV_VRAM_POOL_MAX (1536ULL * 1024 * 1024)
 #define RV_VRAM_DEVICE "/dev/rv-guest-pool"
 
@@ -43,6 +41,9 @@ struct pending_stream { int used; uint32_t ring_idx, sync_count; uint64_t fence;
 struct guest_server {
     struct rv_aperture *aperture;
     uint64_t aperture_size;
+    uint64_t aperture_offset;
+    unsigned lane;
+    unsigned lane_count;
     int ivfd;
     int poolfd;
     bool pool_dmabuf;
@@ -69,7 +70,9 @@ _Static_assert(sizeof(struct rv_ctl_request) == 48, "control request ABI");
 _Static_assert(sizeof(struct rv_ctl_reply) == 200, "control reply ABI");
 
 static volatile sig_atomic_t stopping;
-static _Atomic(struct guest_server *) active_server;
+typedef _Atomic(struct guest_server *) guest_server_slot;
+static _Atomic(guest_server_slot *) active_server_slots;
+static atomic_uint active_server_count;
 
 static void stop(int signal_number)
 {
@@ -86,12 +89,16 @@ static void no_gl_fence(void *cookie, uint32_t fence)
 static void retire_cpu_fence(void *cookie, uint32_t context, uint32_t ring, uint64_t fence)
 {
     (void)cookie;
-    struct guest_server *servers =
-        atomic_load_explicit(&active_server, memory_order_acquire);
-    if (!servers || !context || context > RV_CONTEXT_COUNT ||
+    guest_server_slot *slots =
+        atomic_load_explicit(&active_server_slots, memory_order_acquire);
+    if (!slots || !context || context > atomic_load_explicit(&active_server_count, memory_order_relaxed) ||
         ring >= RV_CTL_MAX_QUEUES)
         return;
-    struct guest_server *s = &servers[context - 1];
+    struct guest_server *servers =
+        atomic_load_explicit(&slots[(context - 1) / RV_CONTEXT_COUNT], memory_order_acquire);
+    if (!servers)
+        return;
+    struct guest_server *s = &servers[(context - 1) % RV_CONTEXT_COUNT];
     if (!ring) {
         atomic_store_explicit(&s->retired_fence, fence, memory_order_release);
         return;
@@ -152,11 +159,6 @@ static struct guest_lease *find_guest_lease(struct guest_server *s, uint64_t id)
     return NULL;
 }
 
-static int is_vram_resource_id(uint64_t id)
-{
-    return id >= RV_VRAM_ID_FIRST && id < RV_VRAM_ID_END;
-}
-
 static int query_vram_pool(struct guest_server *s, struct rv_pool_query *query)
 {
     memset(query, 0, sizeof(*query));
@@ -185,10 +187,9 @@ static int backend_query_caps(void *userdata, uint32_t caps[RV_CTL_CAP_WORDS], u
 static int backend_import_lease(void *userdata, const struct rv_lease_desc *d)
 {
     struct guest_server *s = userdata;
-    if (is_vram_resource_id(d->resource_id))
-        return EINVAL;
-    if (d->offset > s->aperture_size || d->length > s->aperture_size - d->offset ||
-        d->resource_id > UINT32_MAX)
+    if (!rv_lane_owns_id(RV_SHMEM_ID_FIRST, s->lane, s->lane_count, d->resource_id) ||
+        d->offset < sizeof(struct rv_aperture) || d->offset > s->aperture_size ||
+        d->length > s->aperture_size - d->offset)
         return EINVAL;
     struct guest_lease *slot = NULL;
     for (size_t i = 0; i < RV_CTL_MAX_LEASES; ++i)
@@ -196,7 +197,7 @@ static int backend_import_lease(void *userdata, const struct rv_lease_desc *d)
     if (!slot)
         return ENOSPC;
 
-    struct rv_ivshmem_slice slice = { d->offset, d->length };
+    struct rv_ivshmem_slice slice = { s->aperture_offset + d->offset, d->length };
     int fd = ioctl(s->ivfd, VENUS_IVSHMEM_SLICE, &slice);
     if (fd < 0)
         return errno ? errno : EIO;
@@ -222,7 +223,7 @@ static int backend_import_lease(void *userdata, const struct rv_lease_desc *d)
 static int backend_release_lease(void *userdata, const struct rv_lease_desc *d)
 {
     struct guest_server *s = userdata;
-    if (is_vram_resource_id(d->resource_id))
+    if (!rv_lane_owns_id(RV_SHMEM_ID_FIRST, s->lane, s->lane_count, d->resource_id))
         return EINVAL;
     struct guest_lease *lease = find_guest_lease(s, d->resource_id);
     if (!lease)
@@ -416,6 +417,8 @@ static void handle_readback(struct guest_server *s, struct rv_aperture *aperture
 
 static void close_guest_session(struct guest_server *s)
 {
+    if (!s->reply && !s->control)
+        return;
     if (s->reply) {
         virgl_renderer_context_destroy(s->context_id);
         virgl_renderer_resource_unmap(s->reply_resource);
@@ -464,7 +467,7 @@ static enum rv_ctl_status handle_vram_control(struct guest_server *s,
     }
 
     if (q->opcode == RV_CTL_ALLOC_VRAM) {
-        if (!is_vram_resource_id(d->resource_id) ||
+        if (!rv_lane_owns_id(RV_VRAM_ID_FIRST, s->lane, s->lane_count, d->resource_id) ||
             d->resource_class != RV_LEASE_APPLICATION ||
             d->offset != RV_POOL_ALIGN || !d->length ||
             d->length > RV_VRAM_POOL_MAX ||
@@ -530,7 +533,7 @@ static enum rv_ctl_status handle_vram_control(struct guest_server *s,
     }
 
     if (q->opcode == RV_CTL_RELEASE_VRAM) {
-        if (!is_vram_resource_id(d->resource_id) ||
+        if (!rv_lane_owns_id(RV_VRAM_ID_FIRST, s->lane, s->lane_count, d->resource_id) ||
             d->resource_class != RV_LEASE_APPLICATION || !d->length)
             return RV_CTL_INVALID;
         struct guest_lease *lease = find_guest_lease(s, d->resource_id);
@@ -687,13 +690,13 @@ static void process_request(struct rv_aperture *aperture, uint64_t sequence,
         handle_stream(s, aperture, sequence, &request);
     } else if (request.operation == RV_WAIT_GPU) {
         handle_gpu_wait(s, aperture, sequence, &request);
-    } else if (!request.context_id && request.operation == RV_HELLO &&
+    } else if (!s->lane && !request.context_id && request.operation == RV_HELLO &&
                !request.command_bytes && request.reply_bytes == sizeof(uint32_t) * 4) {
         handle_hello(s, aperture, sequence);
-    } else if (!request.context_id && request.operation == RV_SUBMIT &&
+    } else if (!s->lane && !request.context_id && request.operation == RV_SUBMIT &&
                s->reply && request.command_bytes && request.reply_bytes <= s->reply_size) {
         handle_submit(s, aperture, sequence, &request, command, s->reply);
-    } else if (!request.context_id && request.operation == RV_READBACK &&
+    } else if (!s->lane && !request.context_id && request.operation == RV_READBACK &&
                s->reply && !request.command_bytes && request.memory_id &&
                request.memory_size <= RV_LIMIT && request.offset <= request.memory_size &&
                request.reply_bytes <= request.memory_size - request.offset) {
@@ -715,7 +718,7 @@ struct pending_gpu_wait {
 static bool service_gpu_waits(struct rv_aperture *aperture,
                               struct guest_server servers[RV_CONTEXT_COUNT],
                               struct pending_gpu_wait pending[RV_GPU_WAIT_SLOTS],
-                              struct pollfd events[RV_CONTEXT_COUNT + 1],
+                              struct pollfd events[RV_CONTEXT_COUNT],
                               int *timeout)
 {
     const uint64_t now = monotonic_ms();
@@ -724,7 +727,7 @@ static bool service_gpu_waits(struct rv_aperture *aperture,
     *timeout = -1;
     int failed_fd[RV_CONTEXT_COUNT];
     for (uint32_t i = 0; i < RV_CONTEXT_COUNT; ++i) {
-        struct pollfd *event = &events[i + 1];
+        struct pollfd *event = &events[i];
         failed_fd[i] = event->revents & (POLLERR | POLLHUP | POLLNVAL) ? event->fd : -1;
         *event = (struct pollfd){ .fd = -1, .events = POLLIN };
     }
@@ -752,7 +755,7 @@ static bool service_gpu_waits(struct rv_aperture *aperture,
             if (!s->control || pending[i].session_serial != s->session_serial) {
                 status = RV_CTL_DEVICE_LOST;
             } else {
-                struct pollfd *event = &events[context + 1];
+                struct pollfd *event = &events[context];
                 if (!checked[context]) {
                     checked[context] = true;
                     virgl_renderer_context_poll(s->context_id);
@@ -782,14 +785,31 @@ static bool service_gpu_waits(struct rv_aperture *aperture,
     return notified;
 }
 
-struct guest_pm {
+struct guest_lane {
     struct rv_aperture *aperture;
     struct guest_server *servers;
-    const uint64_t *epoch;
-    const uint64_t *completed;
-    uint64_t transition;
+    struct pending_gpu_wait pending[RV_GPU_WAIT_SLOTS];
+    uint32_t peer;
+    uint64_t epoch;
+    uint64_t completed;
     uint64_t retained_epoch;
     uint64_t retained_serial[RV_CONTEXT_COUNT];
+    bool failed;
+};
+
+struct guest_lane_resources {
+    guest_server_slot *slots;
+    unsigned lane_count;
+    int ivfd;
+    int poolfd;
+    bool pool_dmabuf;
+};
+
+struct guest_pm {
+    const struct rv_directory *directory;
+    struct guest_lane *lanes;
+    unsigned lane_count;
+    uint64_t transition;
 };
 
 static bool guest_has_pending_streams(struct guest_server *s)
@@ -805,44 +825,60 @@ static bool guest_has_pending_streams(struct guest_server *s)
 
 static int guest_pm_check(struct guest_pm *pm, uint64_t transition, bool verify)
 {
-    const uint64_t requested =
-        __atomic_load_n(&pm->aperture->client_epoch, __ATOMIC_ACQUIRE);
-    const uint64_t accepted =
-        __atomic_load_n(&pm->aperture->accepted_epoch, __ATOMIC_ACQUIRE);
-    const uint64_t submitted =
-        __atomic_load_n(&pm->aperture->submitted, __ATOMIC_ACQUIRE);
-    if (*pm->epoch != requested || accepted != requested || submitted != *pm->completed)
-        return verify ? EPROTO : EAGAIN;
-
-    if (!verify && pm->transition != transition) {
-        pm->transition = transition;
-        pm->retained_epoch = *pm->epoch;
-        for (unsigned i = 0; i < RV_CONTEXT_COUNT; i++)
-            pm->retained_serial[i] = pm->servers[i].control ? pm->servers[i].session_serial : 0;
-    }
-    if (pm->transition != transition || pm->retained_epoch != *pm->epoch)
-        return EPROTO;
-
+    const bool snapshot = !verify && pm->transition != transition;
     int pending = 0;
     unsigned contexts = 0;
-    for (unsigned i = 0; i < RV_CONTEXT_COUNT; i++) {
-        struct guest_server *s = &pm->servers[i];
-        if (pm->retained_serial[i] != (s->control ? s->session_serial : 0))
-            return EPROTO;
-        if (!s->control)
+    for (unsigned index = 0; index < pm->lane_count; index++) {
+        struct guest_lane *lane = &pm->lanes[index];
+        if (!lane->epoch &&
+            !(__atomic_load_n(&pm->directory->active[index / 64], __ATOMIC_ACQUIRE) &
+              (UINT64_C(1) << (index % 64))))
             continue;
-        contexts++;
-        const int error = virgl_renderer_context_pm_check(s->context_id, transition, verify);
-        if (error && error != EAGAIN)
-            return error;
-        virgl_renderer_context_poll(s->context_id);
-        if (error || guest_has_pending_streams(s))
-            pending = EAGAIN;
+        const struct rv_aperture *aperture = lane->aperture;
+        const uint64_t requested =
+            __atomic_load_n(&aperture->client_epoch, __ATOMIC_ACQUIRE);
+        const uint64_t accepted =
+            __atomic_load_n(&aperture->accepted_epoch, __ATOMIC_ACQUIRE);
+        const uint64_t submitted =
+            __atomic_load_n(&aperture->submitted, __ATOMIC_ACQUIRE);
+        if (lane->epoch != requested ||
+            (!lane->failed && (accepted != requested || submitted != lane->completed)))
+            return verify ? EPROTO : EAGAIN;
+    }
+    if (snapshot)
+        pm->transition = transition;
+    if (pm->transition != transition)
+        return EPROTO;
+
+    for (unsigned index = 0; index < pm->lane_count; index++) {
+        struct guest_lane *lane = &pm->lanes[index];
+        if (snapshot)
+            lane->retained_epoch = lane->epoch;
+        if (lane->retained_epoch != lane->epoch)
+            return EPROTO;
+        if (!lane->servers)
+            continue;
+        for (unsigned i = 0; i < RV_CONTEXT_COUNT; i++) {
+            struct guest_server *s = &lane->servers[i];
+            const uint64_t serial = s->control ? s->session_serial : 0;
+            if (snapshot)
+                lane->retained_serial[i] = serial;
+            if (lane->retained_serial[i] != serial)
+                return EPROTO;
+            if (!s->control)
+                continue;
+            contexts++;
+            const int error = virgl_renderer_context_pm_check(s->context_id, transition, verify);
+            if (error && error != EAGAIN)
+                return error;
+            virgl_renderer_context_poll(s->context_id);
+            if (error || guest_has_pending_streams(s))
+                pending = EAGAIN;
+        }
     }
     if (!pending)
-        fprintf(stderr, "Venus PM %s transition=%llu epoch=%llu contexts=%u\n",
-                verify ? "READY" : "DRAINED", (unsigned long long)transition,
-                (unsigned long long)pm->retained_epoch, contexts);
+        fprintf(stderr, "Venus PM %s transition=%llu contexts=%u\n",
+                verify ? "READY" : "DRAINED", (unsigned long long)transition, contexts);
     return pending;
 }
 
@@ -858,9 +894,8 @@ static int guest_pm_verify(void *context, uint64_t transition)
 
 static int guest_pm_abort(void *context, uint64_t transition)
 {
-    struct guest_pm *pm = context;
-    fprintf(stderr, "Venus PM ABORT transition=%llu epoch=%llu\n",
-            (unsigned long long)transition, (unsigned long long)*pm->epoch);
+    (void)context;
+    fprintf(stderr, "Venus PM ABORT transition=%llu\n", (unsigned long long)transition);
     return 0;
 }
 
@@ -869,40 +904,162 @@ static bool guest_pm_accepts_work(enum rv_renderer_pm_phase phase)
     return phase == RV_RENDERER_RUNNING || phase == RV_RENDERER_DRAINING;
 }
 
-static int serve(struct rv_aperture *aperture, uint64_t aperture_size, int fd,
-                 int poolfd, uint32_t guest, bool pool_dmabuf)
+static int prepare_lane(struct guest_lane *lane, unsigned index,
+                        const struct guest_lane_resources *resources)
 {
-    void *command = malloc(RV_COMMAND_LIMIT);
-    if (!command)
-        return 1;
+    if (lane->servers)
+        return 0;
     struct guest_server *servers = calloc(RV_CONTEXT_COUNT, sizeof(*servers));
-    if (!servers) {
-        free(command);
-        return 1;
-    }
-    for (uint32_t i = 0; i < RV_CONTEXT_COUNT; i++) {
+    if (!servers)
+        return ENOMEM;
+    for (unsigned i = 0; i < RV_CONTEXT_COUNT; i++) {
         struct guest_server *s = &servers[i];
-        s->aperture = aperture;
-        s->aperture_size = aperture_size;
-        s->ivfd = fd;
-        s->poolfd = poolfd;
-        s->pool_dmabuf = pool_dmabuf;
-        s->context_id = i + 1;
-        s->reply_resource = i ? RV_READBACK_RESOURCE + i : RV_REPLY_RESOURCE;
+        s->aperture = lane->aperture;
+        s->aperture_size = RV_APERTURE_SIZE;
+        s->aperture_offset = rv_lane_offset(index);
+        s->lane = index;
+        s->lane_count = resources->lane_count;
+        s->ivfd = resources->ivfd;
+        s->poolfd = resources->poolfd;
+        s->pool_dmabuf = resources->pool_dmabuf;
+        const unsigned context = index * RV_CONTEXT_COUNT + i;
+        s->context_id = context + 1;
+        s->reply_resource = context ? RV_READBACK_RESOURCE + context : RV_REPLY_RESOURCE;
         atomic_init(&s->retired_fence, 0);
-        if (pthread_mutex_init(&s->pending_mutex, NULL)) {
+        const int error = pthread_mutex_init(&s->pending_mutex, NULL);
+        if (error) {
             while (i)
                 pthread_mutex_destroy(&servers[--i].pending_mutex);
             free(servers);
-            free(command);
-            return 1;
+            return error;
         }
     }
+    lane->servers = servers;
+    atomic_store_explicit(&resources->slots[index], servers, memory_order_release);
+    return 0;
+}
 
-    uint64_t completed = 0;
-    uint64_t epoch = 0;
+/* Reset only the lane whose lock was acquired or released by its owner. */
+static bool service_lane(struct guest_lane *lane, unsigned index, uint32_t guest,
+                         void *command, const struct guest_lane_resources *resources)
+{
+    struct rv_aperture *aperture = lane->aperture;
+    const uint64_t requested =
+        __atomic_load_n(&aperture->client_epoch, __ATOMIC_ACQUIRE);
+    if (!requested) {
+        if (lane->epoch && lane->servers) {
+            for (unsigned i = 0; i < RV_CONTEXT_COUNT; i++)
+                close_guest_session(&lane->servers[i]);
+        }
+        lane->epoch = 0;
+        return false;
+    }
+
+    if (requested != lane->epoch) {
+        const uint32_t peer = aperture->client_peer;
+        if (peer >= UINT16_MAX || peer == guest)
+            return false;
+        if (lane->epoch && lane->servers)
+            for (unsigned i = 0; i < RV_CONTEXT_COUNT; i++)
+                close_guest_session(&lane->servers[i]);
+        lane->peer = peer;
+        lane->epoch = requested;
+        lane->completed = 0;
+        memset(lane->pending, 0, sizeof(lane->pending));
+        memset(aperture->gpu_waits, 0, sizeof(aperture->gpu_waits));
+        __atomic_store_n(&aperture->submitted, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&aperture->completed, 0, __ATOMIC_RELAXED);
+        int error = prepare_lane(lane, index, resources);
+        if (!error)
+            error = open_guest_session(&lane->servers[0], requested);
+        lane->failed = error != 0;
+        aperture->client_status = error > 0 ? error : error < 0 ? EIO : 0;
+        __atomic_store_n(&aperture->accepted_epoch, requested, __ATOMIC_RELEASE);
+        return true;
+    }
+
+    if (lane->failed)
+        return false;
+    const uint64_t submitted = __atomic_load_n(&aperture->submitted, __ATOMIC_ACQUIRE);
+    if (submitted < lane->completed || submitted - lane->completed > RV_RING_SIZE) {
+        for (unsigned i = 0; i < RV_CONTEXT_COUNT; i++)
+            close_guest_session(&lane->servers[i]);
+        lane->failed = true;
+        __atomic_store_n(&aperture->accepted_epoch, 0, __ATOMIC_RELEASE);
+        return true;
+    }
+    const bool notify = submitted != lane->completed;
+    while (lane->completed < submitted) {
+        process_request(aperture, ++lane->completed, lane->epoch, command, lane->servers);
+        __atomic_store_n(&aperture->completed, lane->completed, __ATOMIC_RELEASE);
+    }
+    return notify;
+}
+
+static void add_poll_event(struct pollfd *events, struct pollfd *active,
+                           unsigned *event_index, unsigned *active_count, unsigned index)
+{
+    events[index].revents = 0;
+    if (events[index].fd >= 0) {
+        active[*active_count] = events[index];
+        event_index[(*active_count)++] = index;
+    }
+}
+
+static int poll_active_events(struct pollfd *events, struct pollfd *active,
+                              unsigned *event_index, unsigned pm_first,
+                              const uint64_t *live, unsigned words, int timeout)
+{
+    unsigned count = 0;
+    add_poll_event(events, active, event_index, &count, 0);
+    add_poll_event(events, active, event_index, &count, pm_first);
+    add_poll_event(events, active, event_index, &count, pm_first + 1);
+    for (unsigned word = 0; word < words; word++) {
+        for (uint64_t waiting = live[word]; waiting; waiting &= waiting - 1) {
+            const unsigned lane = word * 64 + (unsigned)__builtin_ctzll(waiting);
+            const unsigned first = 1 + lane * RV_CONTEXT_COUNT;
+            for (unsigned slot = 0; slot < RV_CONTEXT_COUNT; slot++)
+                add_poll_event(events, active, event_index, &count, first + slot);
+        }
+    }
+    const int ready = poll(active, count, timeout);
+    if (ready > 0) {
+        for (unsigned i = 0; i < count; i++)
+            events[event_index[i]].revents = active[i].revents;
+    }
+    return ready;
+}
+
+static int serve(void *mapping, unsigned lane_count, int fd,
+                 int poolfd, uint32_t guest, bool pool_dmabuf)
+{
+    struct rv_directory *directory = mapping;
+    const unsigned words = (lane_count + 63) / 64;
+    const unsigned server_count = lane_count * RV_CONTEXT_COUNT;
+    const unsigned pm_event_first = server_count + 1;
+    const unsigned event_count = pm_event_first + 2;
+    int result = 1;
+    void *command = malloc(RV_COMMAND_LIMIT);
+    struct guest_lane *lanes = calloc(lane_count, sizeof(*lanes));
+    guest_server_slot *slots = calloc(lane_count, sizeof(*slots));
+    struct pollfd *events = calloc(event_count, sizeof(*events));
+    struct pollfd *active = calloc(event_count, sizeof(*active));
+    unsigned *event_index = calloc(event_count, sizeof(*event_index));
+    uint64_t *live = calloc(words, sizeof(*live));
+    if (!command || !slots || !lanes || !events || !active || !event_index || !live) {
+        perror("allocate Venus renderer directory");
+        goto out;
+    }
+    for (unsigned index = 0; index < lane_count; index++) {
+        lanes[index].aperture = (void *)((unsigned char *)mapping + rv_lane_offset(index));
+        atomic_init(&slots[index], NULL);
+    }
+    const struct guest_lane_resources resources = {
+        .slots = slots, .lane_count = lane_count, .ivfd = fd, .poolfd = poolfd,
+        .pool_dmabuf = pool_dmabuf,
+    };
     struct guest_pm pm_context = {
-        .aperture = aperture, .servers = servers, .epoch = &epoch, .completed = &completed,
+        .directory = directory, .lanes = lanes, .lane_count = lane_count,
     };
     static const struct rv_renderer_pm_ops pm_ops = {
         .drain = guest_pm_drain, .verify = guest_pm_verify, .abort = guest_pm_abort,
@@ -915,30 +1072,21 @@ static int serve(struct rv_aperture *aperture, uint64_t aperture_size, int fd,
         const char *path = getenv("VENUS_RENDERER_PM_SOCKET");
         if (rv_renderer_pm_open(&power, path ? path : RV_RENDERER_PM_PATH)) {
             perror("Venus renderer PM socket");
-            for (uint32_t i = 0; i < RV_CONTEXT_COUNT; i++)
-                pthread_mutex_destroy(&servers[i].pending_mutex);
-            free(servers);
-            free(command);
-            return 1;
+            goto out;
         }
     }
 
-    atomic_store_explicit(&active_server, servers, memory_order_release);
-    __atomic_store_n(&aperture->ready, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&aperture->accepted_epoch, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&aperture->client_epoch, 0, __ATOMIC_RELAXED);
-    aperture->guest_peer = guest;
-    aperture->gpu_wait_capability = RV_GPU_WAIT_CAPABILITY;
-    aperture->ordered_stream_capability = RV_ORDERED_STREAM_CAPABILITY;
-    __atomic_store_n(&aperture->ready, RV_MAGIC, __ATOMIC_RELEASE);
-    fprintf(stderr, "Venus shared rings ready on IVSHMEM peer %u\n", guest);
+    atomic_store_explicit(&active_server_count, server_count, memory_order_relaxed);
+    atomic_store_explicit(&active_server_slots, slots, memory_order_release);
+    directory->guest_peer = guest;
+    directory->gpu_wait_capability = RV_GPU_WAIT_CAPABILITY;
+    directory->ordered_stream_capability = RV_ORDERED_STREAM_CAPABILITY;
+    __atomic_store_n(&directory->ready, RV_MAGIC, __ATOMIC_RELEASE);
+    fprintf(stderr, "Venus shared rings ready on IVSHMEM peer %u (%u slots available)\n", guest, lane_count);
 
-    uint32_t peer = 0;
-    int result = 0;
-    struct pending_gpu_wait pending[RV_GPU_WAIT_SLOTS] = {0};
-    enum { PM_EVENT_FIRST = RV_CONTEXT_COUNT + 1 };
-    struct pollfd events[PM_EVENT_FIRST + 2] = {{ .fd = fd, .events = POLLIN }};
-    for (uint32_t i = 1; i <= RV_CONTEXT_COUNT; ++i)
+    result = 0;
+    events[0] = (struct pollfd){ .fd = fd, .events = POLLIN };
+    for (unsigned i = 1; i < pm_event_first; i++)
         events[i].fd = -1;
     int timeout = -1;
     while (!stopping) {
@@ -946,7 +1094,7 @@ static int serve(struct rv_aperture *aperture, uint64_t aperture_size, int fd,
         const bool accepts_work = guest_pm_accepts_work(phase);
         events[0].fd = accepts_work ? fd : -1;
         if (!accepts_work)
-            for (unsigned i = 1; i < PM_EVENT_FIRST; i++)
+            for (unsigned i = 1; i < pm_event_first; i++)
                 events[i].fd = -1;
         int delay = accepts_work ? timeout : -1;
         if (phase == RV_RENDERER_DRAINING || phase == RV_RENDERER_VERIFYING ||
@@ -954,16 +1102,18 @@ static int serve(struct rv_aperture *aperture, uint64_t aperture_size, int fd,
             if (delay < 0 || delay > 4)
                 delay = 4;
         }
-        rv_renderer_pm_poll(&power, &events[PM_EVENT_FIRST]);
-        const int ready = poll(events, PM_EVENT_FIRST + 2, delay);
+        rv_renderer_pm_poll(&power, &events[pm_event_first]);
+        /* poll() counts disabled entries against RLIMIT_NOFILE on Linux. */
+        const int ready = poll_active_events(events, active, event_index, pm_event_first,
+                                             live, words, delay);
         if (ready < 0 && errno == EINTR)
             continue;
+        if (ready < 0)
+            perror("poll Venus renderer");
         if (ready < 0 || events[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
             result = 1;
             break;
         }
-
-        bool notify = false;
         const bool doorbell = events[0].revents & POLLIN;
         if (doorbell) {
             uint64_t kicks;
@@ -975,60 +1125,69 @@ static int serve(struct rv_aperture *aperture, uint64_t aperture_size, int fd,
                 break;
             }
         }
-        if (doorbell || phase == RV_RENDERER_DRAINING) {
-            const uint64_t requested =
-                __atomic_load_n(&aperture->client_epoch, __ATOMIC_ACQUIRE);
-            if (requested && requested != epoch) {
-                for (uint32_t i = 0; i < RV_CONTEXT_COUNT; i++)
-                    close_guest_session(&servers[i]);
-                peer = aperture->client_peer;
-                if (peer >= UINT16_MAX || peer == guest)
-                    continue;
-                epoch = requested;
-                completed = 0;
-                memset(pending, 0, sizeof(pending));
-                memset(aperture->gpu_waits, 0, sizeof(aperture->gpu_waits));
-                __atomic_store_n(&aperture->submitted, 0, __ATOMIC_RELAXED);
-                __atomic_store_n(&aperture->completed, 0, __ATOMIC_RELAXED);
-                __atomic_store_n(&aperture->accepted_epoch, epoch, __ATOMIC_RELEASE);
-                (void)open_guest_session(&servers[0], epoch);
-                notify = true;
-            } else if (requested) {
-                const uint64_t submitted =
-                    __atomic_load_n(&aperture->submitted, __ATOMIC_ACQUIRE);
-                if (submitted < completed || submitted - completed > RV_RING_SIZE) {
+
+        timeout = -1;
+        const bool scan = doorbell || phase == RV_RENDERER_DRAINING;
+        for (unsigned word = 0; word < words && accepts_work && !result; word++) {
+            uint64_t clients = live[word];
+            if (scan)
+                clients |= __atomic_load_n(&directory->active[word], __ATOMIC_ACQUIRE);
+            for (; clients; clients &= clients - 1) {
+                const unsigned bit = (unsigned)__builtin_ctzll(clients);
+                const unsigned i = word * 64 + bit;
+                if (i >= lane_count)
+                    break;
+                struct guest_lane *lane = &lanes[i];
+                struct pollfd *context_events = &events[1 + i * RV_CONTEXT_COUNT];
+                bool notify = scan && service_lane(lane, i, guest, command, &resources);
+                if (lane->epoch)
+                    live[word] |= UINT64_C(1) << bit;
+                else
+                    live[word] &= ~(UINT64_C(1) << bit);
+                if (lane->epoch && !lane->failed) {
+                    int lane_timeout;
+                    if (service_gpu_waits(lane->aperture, lane->servers, lane->pending,
+                                          context_events, &lane_timeout))
+                        notify = true;
+                    if (lane_timeout >= 0 && (timeout < 0 || lane_timeout < timeout))
+                        timeout = lane_timeout;
+                } else {
+                    for (unsigned j = 0; j < RV_CONTEXT_COUNT; j++)
+                        context_events[j].fd = -1;
+                }
+                if (notify && write(fd, &lane->peer, sizeof(lane->peer)) != sizeof(lane->peer)) {
                     result = 1;
                     break;
                 }
-                if (submitted != completed) {
-                    fprintf(stderr, "Venus MSI-X doorbell: %llu requests queued\n",
-                            (unsigned long long)(submitted - completed));
-                    while (completed < submitted) {
-                        process_request(aperture, ++completed, epoch, command, servers);
-                        __atomic_store_n(&aperture->completed, completed, __ATOMIC_RELEASE);
-                    }
-                    notify = true;
-                }
             }
         }
-
-        if (epoch && accepts_work &&
-            service_gpu_waits(aperture, servers, pending, events, &timeout))
-            notify = true;
-        if (notify && write(fd, &peer, sizeof(peer)) != sizeof(peer)) {
-            result = 1;
+        if (result)
             break;
-        }
-        rv_renderer_pm_service(&power, &events[PM_EVENT_FIRST], monotonic_ms());
+        rv_renderer_pm_service(&power, &events[pm_event_first], monotonic_ms());
     }
     rv_renderer_pm_close(&power);
-    __atomic_store_n(&aperture->ready, 0, __ATOMIC_RELEASE);
-    for (uint32_t i = 0; i < RV_CONTEXT_COUNT; i++)
-        close_guest_session(&servers[i]);
-    atomic_store_explicit(&active_server, NULL, memory_order_release);
-    for (uint32_t i = 0; i < RV_CONTEXT_COUNT; i++)
-        pthread_mutex_destroy(&servers[i].pending_mutex);
-    free(servers);
+    __atomic_store_n(&directory->ready, 0, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < lane_count; i++) {
+        if (lanes[i].servers) {
+            for (unsigned context = 0; context < RV_CONTEXT_COUNT; context++)
+                close_guest_session(&lanes[i].servers[context]);
+        }
+    }
+    atomic_store_explicit(&active_server_slots, NULL, memory_order_release);
+    for (unsigned i = 0; i < lane_count; i++) {
+        if (lanes[i].servers) {
+            for (unsigned context = 0; context < RV_CONTEXT_COUNT; context++)
+                pthread_mutex_destroy(&lanes[i].servers[context].pending_mutex);
+            free(lanes[i].servers);
+        }
+    }
+out:
+    free(live);
+    free(event_index);
+    free(active);
+    free(events);
+    free(slots);
+    free(lanes);
     free(command);
     return result;
 }
@@ -1058,8 +1217,9 @@ int main(int argc, char **argv)
     }
 
     uint64_t aperture_size;
+    unsigned clients;
     if (ioctl(fd, VENUS_IVSHMEM_SIZE, &aperture_size) < 0 ||
-        (aperture_size != RV_APERTURE_SIZE && aperture_size != RV_APERTURE_LARGE)) {
+        !(clients = rv_lane_count(aperture_size))) {
         fprintf(stderr, "Unsupported IVSHMEM aperture size\n");
         close(poolfd);
         close(fd);
@@ -1095,7 +1255,7 @@ int main(int argc, char **argv)
     uint32_t guest;
     int result = 1;
     if (ioctl(fd, VENUS_IVSHMEM_PEER, &guest) == 0)
-        result = serve(aperture, aperture_size, fd, poolfd, guest, pool_dmabuf);
+        result = serve(aperture, clients, fd, poolfd, guest, pool_dmabuf);
     else
         perror("IVSHMEM peer ID");
     virgl_renderer_cleanup(NULL);

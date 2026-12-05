@@ -29,6 +29,31 @@ static int pool_memory(void *tree, uint64_t *start, uint64_t *size)
     return -1;
 }
 
+/* QEMU virt publishes 64-bit PCI memory as a 3/2/2-cell ranges entry. */
+uint64_t venus_vgpu_pci_memory(const void *tree)
+{
+    const int node = fdt_node_offset_by_compatible(tree, -1, "pci-host-ecam-generic");
+    if (node < 0 || fdt_address_cells(tree, node) != 3 ||
+        fdt_address_cells(tree, fdt_parent_offset(tree, node)) != 2 ||
+        fdt_size_cells(tree, node) != 2)
+        return 0;
+    int bytes;
+    const fdt32_t *ranges = fdt_getprop(tree, node, "ranges", &bytes);
+    const int entry_cells = 7;
+    if (!ranges || bytes < 0 || bytes % (entry_cells * (int)sizeof(*ranges)))
+        return 0;
+    uint64_t largest = 0;
+    for (int offset = 0; offset < bytes / (int)sizeof(*ranges); offset += entry_cells) {
+        if ((fdt32_ld(ranges + offset) & 0x03000000) != 0x03000000)
+            continue;
+        const uint64_t size = (uint64_t)fdt32_ld(ranges + offset + 5) << 32 |
+                              fdt32_ld(ranges + offset + 6);
+        if (size > largest)
+            largest = size;
+    }
+    return largest;
+}
+
 /* The first 4 MiB remains reserved, including the pool identity. */
 int venus_vgpu_add_pool(void *tree, size_t capacity, const uint8_t identity[16])
 {

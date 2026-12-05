@@ -16,18 +16,25 @@
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/sysctl.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include "libfdt.h"
+#include "../../guest/renderer/wire.h"
 
 #define RESOURCES "/Library/Frameworks/Venus.framework/Resources/MicroVM"
 #define GPU_SLOTS 4
 #define PM_PORT "com.texel-arts.venus-vgpu.pm"
+#define PCIE_GPU_WINDOW_MIB 512
+#define VALUE_STRING(value) #value
+#define STRINGIFY(value) VALUE_STRING(value)
 #define POOL_SIZE (INT64_C(1536) << 20)
 
 extern char **environ;
+uint64_t venus_vgpu_pci_memory(const void *tree);
 int venus_vgpu_add_pool(void *tree, size_t capacity, const uint8_t identity[16]);
 
 struct Runtime {
@@ -40,6 +47,7 @@ struct Runtime {
     char doorbell[108];
     char pm_socket[108];
     unsigned slot;
+    unsigned transport_clients;
     pid_t server;
     pid_t qemu;
 };
@@ -316,7 +324,7 @@ static bool guest_ready(const char *path)
     return ready;
 }
 
-static bool prepare_ram(const char *pool, const char *base, const char *dtb)
+static bool prepare_ram(const char *pool, const char *base, const char *dtb, uint64_t *pci_memory)
 {
     const size_t cap = 1024 * 1024 + 4096;
     uint8_t id[16];
@@ -330,6 +338,7 @@ static bool prepare_ram(const char *pool, const char *base, const char *dtb)
         venus_vgpu_add_pool(tree, cap, id)) {
         goto done;
     }
+    *pci_memory = venus_vgpu_pci_memory(tree);
     fd = open(pool, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0 || ftruncate(fd, POOL_SIZE) < 0 || !append_all(fd, id, sizeof(id))) {
         goto done;
@@ -456,7 +465,32 @@ static void clean_runtime(struct Runtime *rt)
             unlink(path);
         }
     }
+    for (unsigned lane = 0; lane < rt->transport_clients; ++lane) {
+        char lock[32];
+        snprintf(lock, sizeof(lock), "doorbell.sock.lock.%u", lane);
+        if (PATH_TO(path, rt->dir, lock))
+            unlink(path);
+    }
     rmdir(rt->dir);
+}
+
+static uint64_t transport_aperture(const char *directory, uint64_t pci_memory)
+{
+    const uint64_t gpu_window = (uint64_t)PCIE_GPU_WINDOW_MIB << 20;
+    uint64_t physical_memory;
+    size_t bytes = sizeof(physical_memory);
+    struct statvfs filesystem;
+    if (pci_memory <= gpu_window || sysctlbyname("hw.memsize", &physical_memory, &bytes, NULL, 0) ||
+        bytes != sizeof(physical_memory) || statvfs(directory, &filesystem) || !filesystem.f_frsize)
+        return 0;
+
+    uint64_t budget = pci_memory - gpu_window;
+    if (physical_memory < budget)
+        budget = physical_memory;
+    if (filesystem.f_bavail <= budget / filesystem.f_frsize)
+        budget = (uint64_t)filesystem.f_bavail * filesystem.f_frsize;
+    /* A PCI BAR is a power of two. Round down to fit the resources above. */
+    return budget ? UINT64_C(1) << (63 - __builtin_clzll(budget)) : 0;
 }
 
 static bool boot(struct Runtime *rt, const struct GPU *selected, enum GPUProfile profile)
@@ -487,6 +521,7 @@ static bool boot(struct Runtime *rt, const struct GPU *selected, enum GPUProfile
         fputs("The bundled QEMU runtime is incomplete. Reinstall Venus vGPU.\n", stderr);
         return false;
     }
+    uint64_t pci_memory;
     if (!PATH_TO(kernel, RESOURCES, "Image") ||
         !PATH_TO(initrd, RESOURCES, "guest.initrd") ||
         !PATH_TO(base, RESOURCES, needs_swap ? "base-nouveau.dtb" : "base.dtb") ||
@@ -497,8 +532,14 @@ static bool boot(struct Runtime *rt, const struct GPU *selected, enum GPUProfile
         !PATH_TO(scratch, rt->dir, "vram.qcow2") ||
         !PATH_TO(link, rt->dir, "pm-link.sock") ||
         access(kernel, R_OK) || access(initrd, R_OK) || (needs_scratch && access(template, R_OK)) || access(root, R_OK) ||
-        !prepare_ram(pool, base, dtb)) {
+        !prepare_ram(pool, base, dtb, &pci_memory)) {
         fputs("Cannot prepare the bundled microVM kernel, guest or RAM.\n", stderr);
+        return false;
+    }
+    const uint64_t aperture_bytes = transport_aperture(rt->dir, pci_memory);
+    rt->transport_clients = rv_lane_count(aperture_bytes);
+    if (!rt->transport_clients) {
+        fputs("Insufficient resources for the Venus shared transport.\n", stderr);
         return false;
     }
     const char *boot_root = root;
@@ -528,8 +569,11 @@ static bool boot(struct Runtime *rt, const struct GPU *selected, enum GPUProfile
             return false;
         }
     }
-    char *server[] = { doorbell_server, "-F", "-S", rt->doorbell,
-                       "-m", rt->dir, "-l", "32M", "-n", "1", NULL };
+    char aperture_capacity[16];
+    snprintf(aperture_capacity, sizeof(aperture_capacity), "%lluM",
+             (unsigned long long)(aperture_bytes >> 20));
+    char *server[] = { doorbell_server, "-F", "-V", "-S", rt->doorbell,
+                       "-m", rt->dir, "-l", aperture_capacity, "-n", "1", NULL };
     rt->server = spawn(server[0], server, rt->qemu_log);
     for (int i = 0; i < 50 && !stopping && !exited(&rt->server); i++) {
         if (ready_socket(rt->doorbell)) {
@@ -546,7 +590,8 @@ static bool boot(struct Runtime *rt, const struct GPU *selected, enum GPUProfile
     char serial[360], ivshmem[240], gpu[400], dma[240], cmdline[256];
     snprintf(cmdline, sizeof(cmdline),
              "console=ttyAMA0,115200n8 rdinit=/init enforcing=1 module.sig_enforce=1 "
-             "pci=hpmmiosize=32M,hpmmioprefsize=512M venus.gpu=%s", profile_name(profile));
+             "pci=hpmmiosize=32M,hpmmioprefsize=" STRINGIFY(PCIE_GPU_WINDOW_MIB) "M venus.gpu=%s",
+             profile_name(profile));
     if (profile == GPU_INTEL) {
         const size_t length = strlen(cmdline);
         snprintf(cmdline + length, sizeof(cmdline) - length, " venus.intel-device=%04x", selected->device);
@@ -582,7 +627,7 @@ static bool boot(struct Runtime *rt, const struct GPU *selected, enum GPUProfile
                                  "virtio-balloon-pci,addr=0x6,free-page-reporting=on,romfile=",
         "-device", "virtio-serial-pci,addr=0x9", "-chardev", guest_chardev, "-chardev", host_chardev,
         "-device", "virtserialport,chardev=venusport,name=" PM_PORT,
-        "-device", "pcie-root-port,id=gpuport,bus=pcie.0,addr=0x3,slot=3,chassis=3,mem-reserve=32M,pref64-reserve=512M,bus-reserve=1",
+        "-device", "pcie-root-port,id=gpuport,bus=pcie.0,addr=0x3,slot=3,chassis=3,mem-reserve=32M,pref64-reserve=" STRINGIFY(PCIE_GPU_WINDOW_MIB) "M,bus-reserve=1",
         "-device", "pcie-root-port,id=dmaport,bus=pcie.0,addr=0x4,slot=4,chassis=4,mem-reserve=8M",
         "-chardev", ivshmem, "-device", "ivshmem-doorbell,chardev=ivshmem,vectors=1,ioeventfd=off,addr=0x5",
         "-device", gpu, "-device", dma,

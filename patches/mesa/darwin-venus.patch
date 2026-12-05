@@ -55,7 +55,7 @@
  endif
 --- /dev/null
 +++ b/src/virtio/vulkan/reverse_venus/ivshmem.c
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,328 @@
 +#include "ivshmem.h"
 +
 +#include <errno.h>
@@ -213,6 +213,14 @@
 +
 +void rv_iv_close(struct rv_ivshmem *iv)
 +{
++    if (iv->epoch) {
++        __atomic_store_n(&iv->aperture->client_epoch, 0, __ATOMIC_RELEASE);
++        __atomic_fetch_and(&iv->directory->active[iv->lane / 64],
++                           ~(UINT64_C(1) << (iv->lane % 64)), __ATOMIC_RELEASE);
++        rv_iv_ring(iv);
++    }
++    if (iv->directory)
++        munmap(iv->directory, RV_DIRECTORY_SIZE);
 +    if (iv->aperture)
 +        munmap(iv->aperture, iv->aperture_size);
 +    if (iv->incoming >= 0)
@@ -226,18 +234,66 @@
 +    *iv = (struct rv_ivshmem){ .connection = -1, .lock = -1, .incoming = -1, .outgoing = -1 };
 +}
 +
++static bool claim_lane(struct rv_ivshmem *iv, const char *path, int fd,
++                       size_t size)
++{
++    const unsigned clients = rv_lane_count(size);
++    if (!clients) {
++        errno = EPROTO;
++        return false;
++    }
++    void *directory = mmap(NULL, RV_DIRECTORY_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    if (directory == MAP_FAILED)
++        return false;
++    iv->directory = directory;
++    if (__atomic_load_n(&iv->directory->ready, __ATOMIC_ACQUIRE) != RV_MAGIC) {
++        errno = EPROTO;
++        return false;
++    }
++    const size_t span = RV_APERTURE_SIZE;
++    char lock_path[sizeof(((struct sockaddr_un *)0)->sun_path) + sizeof(".lock.65534")];
++    for (unsigned lane = 0; lane < clients; ++lane) {
++        int count = snprintf(lock_path, sizeof(lock_path), "%s.lock.%u", path, lane);
++        if (count < 0 || (size_t)count >= sizeof(lock_path)) {
++            errno = ENAMETOOLONG;
++            return false;
++        }
++        int lock = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
++        if (lock < 0)
++            return false;
++        if (flock(lock, LOCK_EX | LOCK_NB)) {
++            int error = errno;
++            close(lock);
++            if (error == EWOULDBLOCK)
++                continue;
++            errno = error;
++            return false;
++        }
++        void *map = mmap(NULL, span, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
++                         (off_t)rv_lane_offset(lane));
++        if (map == MAP_FAILED) {
++            int error = errno;
++            close(lock);
++            errno = error;
++            return false;
++        }
++        iv->lock = lock;
++        iv->lane = lane;
++        iv->lane_count = clients;
++        iv->aperture_size = span;
++        iv->aperture = map;
++        return true;
++    }
++    errno = ENOSPC;
++    return false;
++}
++
 +bool rv_iv_open(struct rv_ivshmem *iv, const char *path, bool managed)
 +{
 +    struct sockaddr_un endpoint = { .sun_family = AF_UNIX };
 +    if (!path || strlen(path) >= sizeof(endpoint.sun_path))
 +        return false;
 +    strcpy(endpoint.sun_path, path);
-+
-+    char lock_path[sizeof(endpoint.sun_path) + sizeof(".lock")];
-+    snprintf(lock_path, sizeof(lock_path), "%s.lock", path);
-+    iv->lock = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-+    if (iv->lock < 0 || flock(iv->lock, LOCK_EX | LOCK_NB))
-+        goto fail;
 +
 +    iv->connection = socket(AF_UNIX, SOCK_STREAM, 0);
 +    const struct timeval timeout = { .tv_sec = 5 };
@@ -262,31 +318,28 @@
 +        if (fd < 0)
 +            goto fail;
 +        struct stat st;
-+        void *mapping = MAP_FAILED;
-+        if (fields[0] == 0 && fields[1] >= 0 && fields[1] < UINT16_MAX &&
++        const bool valid = fields[0] == 0 && fields[1] >= 0 && fields[1] < UINT16_MAX &&
 +            fields[2] == -1 && !fstat(fd, &st) &&
-+            (st.st_size == RV_APERTURE_SIZE || st.st_size == RV_APERTURE_LARGE)) {
-+            iv->aperture_size = (size_t)st.st_size;
-+            mapping = mmap(NULL, iv->aperture_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-+        }
++            st.st_size >= RV_APERTURE_SIZE;
++        const bool claimed = valid && claim_lane(iv, path, fd, (size_t)st.st_size);
++        const int error = valid ? errno : EPROTO;
 +        close(fd);
-+        if (mapping == MAP_FAILED)
++        if (!claimed) {
++            errno = error;
 +            goto fail;
-+        iv->aperture = mapping;
++        }
 +    }
 +
 +    iv->peer = (uint32_t)fields[1];
-+    if (__atomic_load_n(&iv->aperture->ready, __ATOMIC_ACQUIRE) != RV_MAGIC)
-+        goto fail;
-+    if (managed && iv->aperture->gpu_wait_capability != RV_GPU_WAIT_CAPABILITY) {
++    if (managed && iv->directory->gpu_wait_capability != RV_GPU_WAIT_CAPABILITY) {
 +        errno = EPROTONOSUPPORT;
 +        goto fail;
 +    }
-+    if (managed && iv->aperture->ordered_stream_capability != RV_ORDERED_STREAM_CAPABILITY) {
++    if (managed && iv->directory->ordered_stream_capability != RV_ORDERED_STREAM_CAPABILITY) {
 +        errno = ENOTSUP;
 +        goto fail;
 +    }
-+    iv->guest = iv->aperture->guest_peer;
++    iv->guest = iv->directory->guest_peer;
 +    if (iv->guest >= UINT16_MAX || iv->guest == iv->peer)
 +        goto fail;
 +    const uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + UINT64_C(5000000000);
@@ -303,9 +356,25 @@
 +    } while (!iv->epoch);
 +    iv->aperture->client_peer = iv->peer;
 +    __atomic_store_n(&iv->aperture->client_epoch, iv->epoch, __ATOMIC_RELEASE);
-+    if (!rv_iv_ring(iv) || !rv_iv_wait(iv) ||
-+        __atomic_load_n(&iv->aperture->accepted_epoch, __ATOMIC_ACQUIRE) != iv->epoch)
++    __atomic_fetch_or(&iv->directory->active[iv->lane / 64],
++                      UINT64_C(1) << (iv->lane % 64), __ATOMIC_RELEASE);
++    if (!rv_iv_ring(iv))
 +        goto fail;
++    while (__atomic_load_n(&iv->aperture->accepted_epoch, __ATOMIC_ACQUIRE) != iv->epoch) {
++        const int left = remaining(deadline);
++        if (!left) {
++            errno = ETIMEDOUT;
++            goto fail;
++        }
++        if (rv_iv_wait_timeout(iv, left < 100 ? (uint32_t)left : 100))
++            continue;
++        if (errno != ETIMEDOUT || !rv_iv_ring(iv))
++            goto fail;
++    }
++    if (iv->aperture->client_status) {
++        errno = iv->aperture->client_status;
++        goto fail;
++    }
 +    return true;
 +
 +fail: {
@@ -317,7 +386,7 @@
 +}
 --- /dev/null
 +++ b/src/virtio/vulkan/reverse_venus/ivshmem.h
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,30 @@
 +#ifndef VENUS_IVSHMEM_H
 +#define VENUS_IVSHMEM_H
 +
@@ -326,8 +395,11 @@
 +#include <pthread.h>
 +
 +struct rv_ivshmem {
++    struct rv_directory *directory;
 +    struct rv_aperture *aperture;
 +    size_t aperture_size;
++    unsigned lane;
++    unsigned lane_count;
 +    int connection;
 +    int lock;
 +    int incoming;
@@ -347,7 +419,7 @@
 +#endif
 --- /dev/null
 +++ b/src/virtio/vulkan/reverse_venus/rv_client.c
-@@ -0,0 +1,798 @@
+@@ -0,0 +1,799 @@
 +#include "rv_client.h"
 +
 +#include <errno.h>
@@ -427,8 +499,10 @@
 +   session->generation = reply.generation;
 +   session->next_lease_offset =
 +      (sizeof(struct rv_aperture) + 4095u) & ~((uint64_t)4095u);
-+   session->next_resource_id = 0x80000000u;
-+   session->next_vram_id = 0x40000000u;
++   session->lane = rv_transport_lane(session->transport);
++   session->lane_count = rv_transport_lane_count(session->transport);
++   session->next_resource_id = rv_lane_id_base(RV_SHMEM_ID_FIRST, session->lane, session->lane_count);
++   session->next_vram_id = rv_lane_id_base(RV_VRAM_ID_FIRST, session->lane, session->lane_count);
 +
 +   request = (struct rv_ctl_request){ .opcode = RV_CTL_QUERY_CAPS };
 +   if (rv_client_control(&bootstrap, &request, &reply) ||
@@ -708,14 +782,15 @@
 +   pthread_mutex_lock(&client->session->allocator_mutex);
 +   const uint64_t aligned = (size + client->session->vram_alignment - 1) &
 +                            ~(client->session->vram_alignment - 1);
-+   if (client->session->next_vram_id < 0x40000000u ||
-+       client->session->next_vram_id >= 0x80000000u || aligned > client->session->vram_size) {
++   if (!rv_lane_owns_id(RV_VRAM_ID_FIRST, client->session->lane,
++                        client->session->lane_count, client->session->next_vram_id) ||
++       aligned > client->session->vram_size) {
 +      pthread_mutex_unlock(&client->session->allocator_mutex);
 +      errno = ENOSPC;
 +      return -1;
 +   }
 +   const uint32_t id = client->session->next_vram_id;
-+   client->session->next_vram_id = id == 0x7fffffffu ? 0 : id + 1;
++   client->session->next_vram_id++;
 +   struct rv_ctl_request request = { .opcode = RV_CTL_ALLOC_VRAM };
 +   request.u.lease = (struct rv_lease_desc){
 +      .generation = client->generation,
@@ -756,8 +831,8 @@
 +{
 +   if (!client || !lease || !client->session->has_guest_vram ||
 +       lease->generation != client->generation ||
-+       lease->resource_id < 0x40000000u ||
-+       lease->resource_id >= 0x80000000u) {
++       !rv_lane_owns_id(RV_VRAM_ID_FIRST, client->session->lane,
++                        client->session->lane_count, lease->resource_id)) {
 +      errno = EINVAL;
 +      return -1;
 +   }
@@ -899,7 +974,8 @@
 +   }
 +   if (offset > rv_transport_aperture_size(client->session->transport) ||
 +       length > rv_transport_aperture_size(client->session->transport) - offset ||
-+       !client->session->next_resource_id) {
++       !rv_lane_owns_id(RV_SHMEM_ID_FIRST, client->session->lane,
++                        client->session->lane_count, client->session->next_resource_id)) {
 +      errno = ENOSPC;
 +      pthread_mutex_unlock(&client->session->allocator_mutex);
 +      return -1;
@@ -942,10 +1018,7 @@
 +   *map = (unsigned char *)aperture + offset;
 +   if (!from_free)
 +      client->session->next_lease_offset = offset + length;
-+   if (client->session->next_resource_id == UINT32_MAX)
-+      client->session->next_resource_id = 0;
-+   else
-+      client->session->next_resource_id++;
++   client->session->next_resource_id++;
 +   pthread_mutex_unlock(&client->session->allocator_mutex);
 +   return 0;
 +}
@@ -1148,7 +1221,7 @@
 +}
 --- /dev/null
 +++ b/src/virtio/vulkan/reverse_venus/rv_client.h
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,90 @@
 +#ifndef RV_CLIENT_H
 +#define RV_CLIENT_H
 +
@@ -1165,6 +1238,8 @@
 +   pthread_mutex_t allocator_mutex;
 +   uint64_t generation;
 +   uint64_t next_lease_offset;
++   unsigned lane;
++   unsigned lane_count;
 +   uint32_t next_resource_id;
 +   uint32_t next_vram_id;
 +   int vram_fd;
@@ -2038,7 +2113,7 @@
 +#endif
 --- /dev/null
 +++ b/src/virtio/vulkan/reverse_venus/rv_transport.c
-@@ -0,0 +1,664 @@
+@@ -0,0 +1,674 @@
 +#define _DARWIN_C_SOURCE
 +#include "rv_pm.h"
 +#include "rv_transport.h"
@@ -2117,7 +2192,7 @@
 +    if (!transport || current_error(transport))
 +        return false;
 +    const struct rv_aperture *aperture = transport->iv.aperture;
-+    return __atomic_load_n(&aperture->ready, __ATOMIC_ACQUIRE) == RV_MAGIC &&
++    return __atomic_load_n(&transport->iv.directory->ready, __ATOMIC_ACQUIRE) == RV_MAGIC &&
 +           __atomic_load_n(&aperture->accepted_epoch, __ATOMIC_ACQUIRE) ==
 +                transport->iv.epoch;
 +}
@@ -2278,7 +2353,7 @@
 +    }
 +    const char *enable_async = getenv("VENUS_ASYNC_GPU_WAIT");
 +    transport->async_wait =
-+        transport->iv.aperture->gpu_wait_capability == RV_GPU_WAIT_CAPABILITY &&
++        transport->iv.directory->gpu_wait_capability == RV_GPU_WAIT_CAPABILITY &&
 +        (config->managed || !enable_async || strcmp(enable_async, "0"));
 +    if (transport->async_wait) {
 +        error = start_doorbell_thread(transport);
@@ -2481,7 +2556,7 @@
 +            return -1;
 +        }
 +        const uint64_t completed = __atomic_load_n(&aperture->completed, __ATOMIC_ACQUIRE);
-+        if (__atomic_load_n(&aperture->ready, __ATOMIC_ACQUIRE) != RV_MAGIC ||
++        if (__atomic_load_n(&transport->iv.directory->ready, __ATOMIC_ACQUIRE) != RV_MAGIC ||
 +            __atomic_load_n(&aperture->accepted_epoch, __ATOMIC_ACQUIRE) != transport->iv.epoch ||
 +            completed > transport->posted || completed < transport->retired)
 +            return transport_error(transport, EPROTO);
@@ -2699,13 +2774,23 @@
 +    return transport ? transport->iv.aperture : NULL;
 +}
 +
++unsigned rv_transport_lane(const struct rv_transport *transport)
++{
++    return transport->iv.lane;
++}
++
++unsigned rv_transport_lane_count(const struct rv_transport *transport)
++{
++    return transport->iv.lane_count;
++}
++
 +size_t rv_transport_aperture_size(const struct rv_transport *transport)
 +{
 +    return transport ? transport->iv.aperture_size : 0;
 +}
 --- /dev/null
 +++ b/src/virtio/vulkan/reverse_venus/rv_transport.h
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,45 @@
 +#ifndef RV_TRANSPORT_H
 +#define RV_TRANSPORT_H
 +#include "wire.h"
@@ -2748,6 +2833,8 @@
 +void rv_transport_mark_lost(struct rv_transport *);
 +void *rv_transport_aperture(struct rv_transport *);
 +size_t rv_transport_aperture_size(const struct rv_transport *);
++unsigned rv_transport_lane(const struct rv_transport *);
++unsigned rv_transport_lane_count(const struct rv_transport *);
 +#endif
 --- /dev/null
 +++ b/src/virtio/vulkan/reverse_venus/venus_hw.h
@@ -3654,7 +3741,7 @@
 +}
 --- /dev/null
 +++ b/src/virtio/vulkan/reverse_venus/wire.h
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,134 @@
 +#ifndef REVERSE_VENUS_WIRE_H
 +#define REVERSE_VENUS_WIRE_H
 +
@@ -3662,7 +3749,7 @@
 +#include <stdint.h>
 +
 +enum {
-+    RV_MAGIC = 0x33565652,
++    RV_MAGIC = 0x36565652,
 +    RV_HELLO = 1,
 +    RV_SUBMIT,
 +    RV_READBACK,
@@ -3673,11 +3760,14 @@
 +    RV_CONTEXT_OPEN,
 +    RV_CONTEXT_CLOSE,
 +    RV_CONTEXT_COUNT = 16,
++    /* IVSHMEM doorbells use 16-bit peer IDs. One ID is reserved for the VM. */
++    RV_IVSHMEM_CLIENT_CAPACITY = UINT16_MAX - 1,
 +    RV_REPLY_RESOURCE = 1,
 +    RV_READBACK_RESOURCE = 2,
 +    RV_LIMIT = 1024 * 1024,
-+    RV_APERTURE_SIZE = 4 * 1024 * 1024,
-+    RV_APERTURE_LARGE = 32 * 1024 * 1024,
++    RV_APERTURE_SIZE = 32 * 1024 * 1024,
++    RV_DIRECTORY_SIZE = 16 * 1024,
++    RV_DIRECTORY_WORDS = (RV_IVSHMEM_CLIENT_CAPACITY + 63) / 64,
 +    RV_RING_SIZE = 8,
 +    RV_GPU_WAIT_CAPABILITY = 0x57414954,
 +    RV_ORDERED_STREAM_CAPABILITY = 0x4f524452,
@@ -3718,14 +3808,19 @@
 +
 +/* Tickets are one-based. A slot cannot be reused until the host retires its
 + * completion. The only data on the notification channel after setup is a kick. */
-+struct rv_aperture {
-+    _Alignas(64) uint32_t ready;
++struct rv_directory {
++    uint32_t ready;
 +    uint32_t guest_peer;
-+    uint32_t client_peer;
-+    uint64_t client_epoch;
-+    uint64_t accepted_epoch;
 +    uint32_t gpu_wait_capability;
 +    uint32_t ordered_stream_capability;
++    _Alignas(64) uint64_t active[RV_DIRECTORY_WORDS];
++};
++
++struct rv_aperture {
++    uint32_t client_peer;
++    int32_t client_status;
++    uint64_t client_epoch;
++    uint64_t accepted_epoch;
 +    _Alignas(64) uint64_t submitted;
 +    _Alignas(64) uint64_t completed;
 +    _Alignas(64) struct rv_submission requests[RV_RING_SIZE];
@@ -3733,13 +3828,46 @@
 +    struct rv_gpu_wait_slot gpu_waits[RV_GPU_WAIT_SLOTS];
 +};
 +
++static inline uint32_t rv_lane_count(uint64_t size)
++{
++    if (size < RV_DIRECTORY_SIZE || (size & (size - 1)))
++        return 0;
++    const uint64_t lanes = (size - RV_DIRECTORY_SIZE) / RV_APERTURE_SIZE;
++    return lanes > RV_IVSHMEM_CLIENT_CAPACITY ? RV_IVSHMEM_CLIENT_CAPACITY : (uint32_t)lanes;
++}
++
++static inline uint64_t rv_lane_offset(uint32_t lane)
++{
++    return RV_DIRECTORY_SIZE + (uint64_t)lane * RV_APERTURE_SIZE;
++}
++
++/* Virglrenderer resource handles are global to the guest renderer. */
++#define RV_VRAM_ID_FIRST UINT32_C(0x40000000)
++#define RV_SHMEM_ID_FIRST UINT32_C(0x80000000)
++
++static inline uint32_t rv_lane_id_stride(uint32_t clients)
++{
++    return RV_VRAM_ID_FIRST / clients;
++}
++
++static inline uint32_t rv_lane_id_base(uint32_t first, uint32_t lane, uint32_t clients)
++{
++    return first + lane * rv_lane_id_stride(clients);
++}
++
++static inline int rv_lane_owns_id(uint32_t first, uint32_t lane, uint32_t clients, uint64_t id)
++{
++    const uint32_t base = rv_lane_id_base(first, lane, clients);
++    return id >= base && id - base < rv_lane_id_stride(clients);
++}
++
 +static inline size_t rv_slot(uint64_t sequence)
 +{
 +    return (sequence - 1) % RV_RING_SIZE;
 +}
 +
++_Static_assert(sizeof(struct rv_directory) <= RV_DIRECTORY_SIZE, "client directory capacity");
 +_Static_assert(sizeof(struct rv_request) == 40, "wire request layout");
-+_Static_assert(offsetof(struct rv_aperture, ordered_stream_capability) == 36, "wire capability layout");
 +_Static_assert(offsetof(struct rv_aperture, requests) == 192, "wire aperture layout");
 +_Static_assert((sizeof(struct rv_aperture) + 4095) / 4096 ==
 +               (offsetof(struct rv_aperture, gpu_waits) + 4095) / 4096,
