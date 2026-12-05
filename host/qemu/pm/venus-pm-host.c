@@ -10,11 +10,12 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#define MAX_PM_CLIENTS 64
 #define OUTPUT_CAPACITY (4 * VENUS_PM_FRAME_SIZE)
 
 struct VenusPMPeer {
     struct VenusPMHost *host;
+    struct VenusPMPeer *next;
+    struct VenusPMPeer **link;
     struct VenusPMClient drain;
     int fd;
     bool enrolled;
@@ -31,7 +32,7 @@ struct VenusPMHost {
     void *opaque;
     int listener;
     struct sockaddr_un address;
-    struct VenusPMPeer peers[MAX_PM_CLIENTS];
+    struct VenusPMPeer *peers;
 };
 
 static void read_peer(void *opaque);
@@ -50,10 +51,14 @@ static void close_peer(struct VenusPMPeer *peer, bool report)
 
     peer->host->watch(peer->fd, NULL, NULL, NULL);
     close(peer->fd);
-    peer->fd = -1;
-    peer->enrolled = false;
+    struct VenusPMHost *host = peer->host;
+    *peer->link = peer->next;
+    if (peer->next) {
+        peer->next->link = peer->link;
+    }
+    free(peer);
     if (report && active) {
-        peer->host->notify(peer->host->opaque, VENUS_PM_HOST_CLIENT_FAILED);
+        host->notify(host->opaque, VENUS_PM_HOST_CLIENT_FAILED);
     }
 }
 
@@ -74,7 +79,7 @@ static void write_peer(void *opaque)
     struct VenusPMPeer *peer = opaque;
     ssize_t size;
 
-    if (peer->fd < 0 || !peer->output_size) {
+    if (!peer->output_size) {
         return;
     }
     size = send(peer->fd, peer->output, peer->output_size, 0);
@@ -139,9 +144,6 @@ static void read_peer(void *opaque)
     struct VenusPMFrame frame;
     ssize_t size;
 
-    if (peer->fd < 0) {
-        return;
-    }
     size = recv(peer->fd, peer->input + peer->input_size,
                 VENUS_PM_FRAME_SIZE - peer->input_size, 0);
     if (size < 0 && (errno == EAGAIN || errno == EINTR)) {
@@ -181,12 +183,18 @@ static void accept_peer(void *opaque)
     }
     if (host->transition.phase == VENUS_PM_RUNNING && configure_socket(fd) &&
         getpeereid(fd, &uid, &gid) == 0 && uid == geteuid()) {
-        for (size_t i = 0; i < MAX_PM_CLIENTS; i++) {
-            if (host->peers[i].fd < 0) {
-                host->peers[i] = (struct VenusPMPeer){ .host = host, .fd = fd };
-                watch_peer(&host->peers[i]);
-                return;
+        struct VenusPMPeer *peer = calloc(1, sizeof(*peer));
+        if (peer) {
+            peer->host = host;
+            peer->fd = fd;
+            peer->link = &host->peers;
+            peer->next = host->peers;
+            if (peer->next) {
+                peer->next->link = &peer->next;
             }
+            host->peers = peer;
+            watch_peer(peer);
+            return;
         }
     }
     close(fd);
@@ -242,7 +250,7 @@ struct VenusPMHost *venus_pm_host_open(const char *path, VenusPMWatch *watch,
         errno = error;
         return NULL;
     }
-    if (chmod(path, 0600) < 0 || listen(fd, MAX_PM_CLIENTS) < 0) {
+    if (chmod(path, 0600) < 0 || listen(fd, SOMAXCONN) < 0) {
         error = errno;
         unlink(path);
         close(fd);
@@ -257,19 +265,14 @@ struct VenusPMHost *venus_pm_host_open(const char *path, VenusPMWatch *watch,
     do {
         arc4random_buf(&host->transition.cookie, sizeof(host->transition.cookie));
     } while (!host->transition.cookie);
-    for (size_t i = 0; i < MAX_PM_CLIENTS; i++) {
-        host->peers[i].fd = -1;
-    }
     watch(fd, accept_peer, NULL, host);
     return host;
 }
 
 void venus_pm_host_close(struct VenusPMHost *host)
 {
-    for (size_t i = 0; i < MAX_PM_CLIENTS; i++) {
-        if (host->peers[i].fd >= 0) {
-            close_peer(&host->peers[i], false);
-        }
+    while (host->peers) {
+        close_peer(host->peers, false);
     }
     host->watch(host->listener, NULL, NULL, NULL);
     close(host->listener);
@@ -281,8 +284,8 @@ static void broadcast(struct VenusPMHost *host, const struct VenusPMFrame *frame
 {
     bool failed = false;
 
-    for (size_t i = 0; i < MAX_PM_CLIENTS; i++) {
-        struct VenusPMPeer *peer = &host->peers[i];
+    for (struct VenusPMPeer *peer = host->peers, *next; peer; peer = next) {
+        next = peer->next;
 
         if (peer->enrolled && !queue_frame(peer, frame)) {
             close_peer(peer, false);
@@ -301,12 +304,12 @@ bool venus_pm_host_prepare(struct VenusPMHost *host, struct VenusPMFrame *guest)
     if (host->transition.phase != VENUS_PM_RUNNING) {
         return false;
     }
-    for (size_t i = 0; i < MAX_PM_CLIENTS; i++) {
-        struct VenusPMPeer *peer = &host->peers[i];
+    for (struct VenusPMPeer *peer = host->peers, *next; peer; peer = next) {
+        next = peer->next;
 
         if (peer->enrolled) {
             enrolled++;
-        } else if (peer->fd >= 0) {
+        } else {
             close_peer(peer, false);
         }
     }

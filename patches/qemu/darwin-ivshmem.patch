@@ -45,7 +45,35 @@
  
 --- a/contrib/ivshmem-server/ivshmem-server.c
 +++ b/contrib/ivshmem-server/ivshmem-server.c
-@@ -127,6 +127,35 @@
+@@ -10,6 +10,7 @@
+ #include "qemu/host-utils.h"
+ #include "qemu/sockets.h"
+ 
++#include <poll.h>
+ #include <sys/socket.h>
+ #include <sys/un.h>
+ 
+@@ -26,7 +27,7 @@
+ #define IVSHMEM_SERVER_MAX_HUGEPAGE_SIZE (1024 * 1024 * 1024)
+ 
+ /** default listen backlog (number of sockets not accepted) */
+-#define IVSHMEM_SERVER_LISTEN_BACKLOG 10
++#define IVSHMEM_SERVER_LISTEN_BACKLOG SOMAXCONN
+ 
+ /* send message to a client unix socket */
+ static int
+@@ -83,7 +84,9 @@
+ 
+     /* advertise the deletion to other peers */
+     QTAILQ_FOREACH(other_peer, &server->peer_list, next) {
+-        ivshmem_server_send_one_msg(other_peer->sock_fd, peer->id, -1);
++        if (!server->primary_only || !peer->id || !other_peer->id) {
++            ivshmem_server_send_one_msg(other_peer->sock_fd, peer->id, -1);
++        }
+     }
+ 
+     for (vector = 0; vector < peer->vectors_count; vector++) {
+@@ -127,7 +130,58 @@
      return 0;
  }
  
@@ -79,9 +107,56 @@
 +}
 +
  /* handle message on listening unix socket (new client connection) */
++static int ivshmem_server_send_vectors(const IvshmemServerPeer *to,
++                                        IvshmemServerPeer *from)
++{
++    for (unsigned vector = 0; vector < from->vectors_count; vector++) {
++        int fd = to == from ? event_notifier_get_fd(&from->vectors[vector]) :
++                              from->vectors[vector].wfd;
++        if (ivshmem_server_send_one_msg(to->sock_fd, from->id, fd) < 0) {
++            return -1;
++        }
++    }
++    return 0;
++}
++
++static uint16_t ivshmem_next_peer_id(IvshmemServer *server)
++{
++    uint16_t id = server->cur_id++;
++    if (server->primary_only && server->cur_id == G_MAXUINT16) {
++        server->cur_id = 1;
++    }
++    return id;
++}
++
  static int
  ivshmem_server_handle_new_conn(IvshmemServer *server)
-@@ -180,7 +209,7 @@
+ {
+@@ -167,7 +221,7 @@
+         if (ivshmem_server_search_peer(server, server->cur_id) == NULL) {
+             break;
+         }
+-        server->cur_id++;
++        ivshmem_next_peer_id(server);
+     }
+     if (i == G_MAXUINT16) {
+         IVSHMEM_SERVER_DEBUG(server, "cannot allocate new client id\n");
+@@ -175,12 +229,21 @@
+         g_free(peer);
+         return -1;
+     }
+-    peer->id = server->cur_id++;
++    peer->id = ivshmem_next_peer_id(server);
++    IvshmemServerPeer *primary = NULL;
++    if (server->primary_only && peer->id != 0) {
++        primary = ivshmem_server_search_peer(server, 0);
++        if (!primary) {
++            close(newfd);
++            g_free(peer);
++            return -1;
++        }
++    }
+ 
      /* create eventfd, one per vector */
      peer->vectors_count = server->n_vectors;
      for (i = 0; i < peer->vectors_count; i++) {
@@ -90,3 +165,245 @@
              IVSHMEM_SERVER_DEBUG(server, "cannot create eventfd\n");
              goto fail;
          }
+@@ -192,28 +255,42 @@
+         goto fail;
+     }
+ 
+-    /* advertise the new peer to others */
+-    QTAILQ_FOREACH(other_peer, &server->peer_list, next) {
+-        for (i = 0; i < peer->vectors_count; i++) {
+-            ivshmem_server_send_one_msg(other_peer->sock_fd, peer->id,
+-                                        peer->vectors[i].wfd);
++    if (server->primary_only) {
++        /* Venus clients ring only the VM. Keep peer notifications linear. */
++        if (primary && ivshmem_server_send_vectors(primary, peer) < 0) {
++            goto fail;
+         }
+-    }
+-
+-    /* advertise the other peers to the new one */
+-    QTAILQ_FOREACH(other_peer, &server->peer_list, next) {
++        if ((primary && ivshmem_server_send_vectors(peer, primary) < 0) ||
++            ivshmem_server_send_vectors(peer, peer) < 0) {
++            if (primary) {
++                ivshmem_server_send_one_msg(primary->sock_fd, peer->id, -1);
++            }
++            goto fail;
++        }
++    } else {
++        /* advertise the new peer to others */
++        QTAILQ_FOREACH(other_peer, &server->peer_list, next) {
++            for (i = 0; i < peer->vectors_count; i++) {
++                ivshmem_server_send_one_msg(other_peer->sock_fd, peer->id,
++                                            peer->vectors[i].wfd);
++            }
++        }
++
++        /* advertise the other peers to the new one */
++        QTAILQ_FOREACH(other_peer, &server->peer_list, next) {
++            for (i = 0; i < peer->vectors_count; i++) {
++                ivshmem_server_send_one_msg(peer->sock_fd, other_peer->id,
++                                            other_peer->vectors[i].wfd);
++            }
++        }
++
++        /* advertise the new peer to itself */
+         for (i = 0; i < peer->vectors_count; i++) {
+-            ivshmem_server_send_one_msg(peer->sock_fd, other_peer->id,
+-                                        other_peer->vectors[i].wfd);
++            ivshmem_server_send_one_msg(peer->sock_fd, peer->id,
++                                        event_notifier_get_fd(&peer->vectors[i]));
+         }
+     }
+ 
+-    /* advertise the new peer to itself */
+-    for (i = 0; i < peer->vectors_count; i++) {
+-        ivshmem_server_send_one_msg(peer->sock_fd, peer->id,
+-                                    event_notifier_get_fd(&peer->vectors[i]));
+-    }
+-
+     QTAILQ_INSERT_TAIL(&server->peer_list, peer, next);
+     IVSHMEM_SERVER_DEBUG(server, "new peer id = %" PRId64 "\n",
+                          peer->id);
+@@ -234,25 +311,25 @@
+  * if the shm file is in a hugetlbfs that cannot be truncated to the
+  * shm_size value. */
+ static int
+-ivshmem_server_ftruncate(int fd, unsigned shmsize)
++ivshmem_server_ftruncate(int fd, uint64_t shmsize)
+ {
+-    int ret;
+     struct stat mapstat;
+ 
+-    /* align shmsize to next power of 2 */
+-    shmsize = pow2ceil(shmsize);
+-
+-    if (fstat(fd, &mapstat) != -1 && mapstat.st_size == shmsize) {
++    if (!shmsize || shmsize > INT64_MAX ||
++        !(shmsize = pow2ceil(shmsize)) || shmsize > INT64_MAX) {
++        errno = EOVERFLOW;
++        return -1;
++    }
++    if (fstat(fd, &mapstat) == 0 && mapstat.st_size == shmsize) {
+         return 0;
+     }
+ 
+-    while (shmsize <= IVSHMEM_SERVER_MAX_HUGEPAGE_SIZE) {
+-        ret = ftruncate(fd, shmsize);
+-        if (ret == 0) {
+-            return ret;
++    do {
++        if (ftruncate(fd, shmsize) == 0) {
++            return 0;
+         }
+         shmsize *= 2;
+-    }
++    } while (shmsize <= IVSHMEM_SERVER_MAX_HUGEPAGE_SIZE);
+ 
+     return -1;
+ }
+@@ -436,6 +513,38 @@
+     return 0;
+ }
+ 
++/* Wait for readiness without imposing select()'s descriptor-number limit. */
++int ivshmem_server_poll(IvshmemServer *server)
++{
++    g_autoptr(GArray) events = g_array_new(false, false, sizeof(struct pollfd));
++    struct pollfd listener = { .fd = server->sock_fd, .events = POLLIN };
++    IvshmemServerPeer *peer, *next;
++
++    g_array_append_val(events, listener);
++    QTAILQ_FOREACH(peer, &server->peer_list, next) {
++        struct pollfd client = { .fd = peer->sock_fd, .events = POLLIN };
++        g_array_append_val(events, client);
++    }
++    int ready = poll((struct pollfd *)events->data, events->len, -1);
++    if (ready <= 0) {
++        return ready;
++    }
++    if (g_array_index(events, struct pollfd, 0).revents & (POLLERR | POLLNVAL)) {
++        errno = EIO;
++        return -1;
++    }
++    unsigned index = 1;
++    QTAILQ_FOREACH_SAFE(peer, &server->peer_list, next, next) {
++        if (g_array_index(events, struct pollfd, index++).revents) {
++            ivshmem_server_free_peer(server, peer);
++        }
++    }
++    if (g_array_index(events, struct pollfd, 0).revents & POLLIN) {
++        ivshmem_server_handle_new_conn(server);
++    }
++    return ready;
++}
++
+ /* lookup peer from its id */
+ IvshmemServerPeer *
+ ivshmem_server_search_peer(IvshmemServer *server, int64_t peer_id)
+--- a/contrib/ivshmem-server/ivshmem-server.h
++++ b/contrib/ivshmem-server/ivshmem-server.h
+@@ -69,6 +69,7 @@
+     unsigned n_vectors;              /**< number of vectors */
+     uint16_t cur_id;                 /**< id to be given to next client */
+     bool verbose;                    /**< true in verbose mode */
++    bool primary_only;               /**< clients exchange vectors with peer 0 */
+     QTAILQ_HEAD(, IvshmemServerPeer) peer_list; /**< list of peers */
+ } IvshmemServer;
+ 
+@@ -141,6 +142,7 @@
+  * Returns: 0 on success, or a negative value on error
+  */
+ int ivshmem_server_handle_fds(IvshmemServer *server, fd_set *fds, int maxfd);
++int ivshmem_server_poll(IvshmemServer *server);
+ 
+ /**
+  * Search a peer from its identifier
+--- a/contrib/ivshmem-server/main.c
++++ b/contrib/ivshmem-server/main.c
+@@ -27,6 +27,7 @@
+ typedef struct IvshmemServerArgs {
+     bool verbose;
+     bool foreground;
++    bool primary_only;
+     const char *pid_file;
+     const char *unix_socket_path;
+     const char *shm_path;
+@@ -42,6 +43,7 @@
+            "  -h: show this help\n"
+            "  -v: verbose mode\n"
+            "  -F: foreground mode (default is to daemonize)\n"
++           "  -V: exchange peer notifications with the first connection only\n"
+            "  -p <pid-file>: path to the PID file (used in daemon mode only)\n"
+            "     default " IVSHMEM_SERVER_DEFAULT_PID_FILE "\n"
+            "  -S <unix-socket-path>: path to the unix socket to listen to\n"
+@@ -72,7 +74,7 @@
+     uint64_t v;
+     Error *err = NULL;
+ 
+-    while ((c = getopt(argc, argv, "hvFp:S:m:M:l:n:")) != -1) {
++    while ((c = getopt(argc, argv, "hvFVp:S:m:M:l:n:")) != -1) {
+ 
+         switch (c) {
+         case 'h': /* help */
+@@ -88,6 +90,10 @@
+             args->foreground = 1;
+             break;
+ 
++        case 'V':
++            args->primary_only = true;
++            break;
++
+         case 'p': /* pid file */
+             args->pid_file = optarg;
+             break;
+@@ -146,36 +152,13 @@
+ static int
+ ivshmem_server_poll_events(IvshmemServer *server)
+ {
+-    fd_set fds;
+-    int ret = 0, maxfd;
+-
+     while (!ivshmem_server_quit) {
+-
+-        FD_ZERO(&fds);
+-        maxfd = 0;
+-        ivshmem_server_get_fds(server, &fds, &maxfd);
+-
+-        ret = select(maxfd, &fds, NULL, NULL, NULL);
+-
+-        if (ret < 0) {
+-            if (errno == EINTR) {
+-                continue;
+-            }
+-
+-            fprintf(stderr, "select error: %s\n", strerror(errno));
+-            break;
++        if (ivshmem_server_poll(server) < 0 && errno != EINTR) {
++            fprintf(stderr, "ivshmem poll error: %s\n", strerror(errno));
++            return -1;
+         }
+-        if (ret == 0) {
+-            continue;
+-        }
+-
+-        if (ivshmem_server_handle_fds(server, &fds, maxfd) < 0) {
+-            fprintf(stderr, "ivshmem_server_handle_fds() failed\n");
+-            break;
+-        }
+     }
+-
+-    return ret;
++    return 0;
+ }
+ 
+ static void
+@@ -237,6 +220,8 @@
+         goto err;
+     }
+ 
++    server.primary_only = args.primary_only;
++
+     /* start the ivshmem server (open shm & unix socket) */
+     if (ivshmem_server_start(&server) < 0) {
+         fprintf(stderr, "cannot bind\n");
